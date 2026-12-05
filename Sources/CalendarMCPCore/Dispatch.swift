@@ -2,16 +2,15 @@ import Foundation
 
 /// Routes a `tools/call` to the store and renders the answer.
 ///
-/// Never touches EventKit directly — everything goes through `EventStore`, which is
+/// Never touches EventKit directly: everything goes through `EventStore`, which is
 /// what lets the tests drive every branch below against an in-memory double with no
 /// calendar and no consent dialog.
 public struct CalendarTools: ToolHandler {
     private let store: any EventStore
     private let calendar: Calendar
     private let format: Format
-    /// Injected so time-dependent output (elapsed-since text, the past/in-progress/
-    /// upcoming state shown in `detail`, the day a search with no dates starts from) can be
-    /// tested at a fixed instant instead of depending on when the suite happens to run.
+    /// Injected so the day a search with no dates starts from can be tested at a fixed
+    /// instant instead of depending on when the suite happens to run.
     private let now: @Sendable () -> Date
     private let timeout: Duration
     private let scanBudget: Duration
@@ -47,18 +46,13 @@ public struct CalendarTools: ToolHandler {
             return failure(error, tool: parameters.name, since: started)
         case nil:
             return failure(
-                ToolError.timedOut(seconds: Int(timeout.components.seconds)),
-                tool: parameters.name, since: started)
+                ToolError.timedOut(seconds: Int(timeout.components.seconds)), tool: parameters.name, since: started)
         }
     }
 
-    private func failure(
-        _ error: any Error, tool: String, since started: ContinuousClock.Instant
-    ) -> ToolOutput {
+    private func failure(_ error: any Error, tool: String, since started: ContinuousClock.Instant) -> ToolOutput {
         Diagnostics.toolFailed(tool, error: error, since: started)
-        let message =
-            (error as? ToolError)?.message
-            ?? ToolError.storeFailure(error.localizedDescription).message
+        let message = (error as? ToolError)?.message ?? ToolError.storeFailure(error.localizedDescription).message
         return ToolOutput(text: message, isError: true)
     }
 
@@ -71,20 +65,22 @@ public struct CalendarTools: ToolHandler {
             throw ToolError.unknownTool(parameters.name)
         }
         // An argument the tool does not take is refused, not ignored: a search sent with a
-        // misspelt `from` would otherwise run from today, as if no date had been given, and
-        // look like an answer.
+        // misspelt `startDate` would otherwise run from today and look like an answer.
         let taken = (tool.inputSchema.objectValue?["properties"]?.objectValue ?? [:]).keys.sorted()
         if let stray = (parameters.arguments ?? [:]).keys.sorted().first(where: { !taken.contains($0) }) {
             throw ToolError.unknownArgument(name: stray, tool: tool.name, taken: taken)
         }
-        if parameters.name == ToolCatalog.statusName {
-            return format.status(store.authorization(), binaryPath: Self.binaryPath)
-        }
+        if parameters.name == ToolCatalog.statusName { return status() }
 
         try await requireAccess()
 
         switch parameters.name {
-        case ToolCatalog.listName: return try await list(arguments)
+        case ToolCatalog.listSourcesName: return try await listSources(arguments)
+        case ToolCatalog.listCalendarsName: return try await listCalendars(arguments)
+        case ToolCatalog.createCalendarName: return try await createCalendar(arguments)
+        case ToolCatalog.updateCalendarName: return try await updateCalendar(arguments)
+        case ToolCatalog.deleteCalendarName: return try await deleteCalendar(arguments)
+        case ToolCatalog.refreshSourcesName: return try await refreshSources()
         case ToolCatalog.searchName: return try await search(arguments)
         case ToolCatalog.getName: return try await get(arguments)
         case ToolCatalog.createName: return try await create(arguments)
@@ -102,83 +98,126 @@ public struct CalendarTools: ToolHandler {
         guard authorization.isUsable else { throw ToolError.notAuthorized(authorization) }
     }
 
-    // MARK: Calendars
+    // MARK: Status
 
-    private func list(_ arguments: Arguments) async throws -> String {
-        let page = try arguments.page(
-            defaultLimit: Configuration.defaultCalendarLimit, limits: Configuration.calendarLimitRange)
-        let calendars = try await store.calendars().sorted(by: Self.precedes)
+    private func status() -> String {
+        let authorization = store.authorization()
+        let limits: Value = [
+            "sourcesPerPage": .int(Configuration.defaultSourceLimit),
+            "calendarsPerPage": .int(Configuration.defaultCalendarLimit),
+            "eventsPerPage": .int(Configuration.defaultSearchLimit),
+            "searchReachDays": .int(Configuration.longestScanDays),
+            "eventRecordCharacters": .int(Configuration.defaultMaxCharacters),
+            "attendeesPerPage": .int(Configuration.defaultAttendeeLimit),
+            "deletedRecordCharacters": .int(Configuration.deletedRecordCharacters),
+            "callTimeoutSeconds": .int(Int(Configuration.callTimeout.components.seconds)),
+        ]
+        let value: Value = [
+            "authorizationStatus": .string(authorization.name),
+            "timeZone": .string(calendar.timeZone.identifier),
+            "binary": .string(Self.binaryPath),
+            "limits": limits,
+        ]
+        // What to do comes first, like every other notice, and the data after it.
+        let remedy = authorization == .fullAccess ? [] : [ToolError.authorizationMessage(authorization)]
+        return ToolStandard.withNotices(remedy, Format.json(value))
+    }
+
+    // MARK: Sources and calendars
+
+    private func listSources(_ arguments: Arguments) async throws -> String {
+        let page = try arguments.page(defaultLimit: Configuration.defaultSourceLimit, limits: Configuration.sourceLimitRange)
+        let sources = try await store.sources().sorted {
+            ($0.title.lowercased(), $0.sourceIdentifier) < ($1.title.lowercased(), $1.sourceIdentifier)
+        }
         return ToolStandard.page(
-            of: calendars, limit: page.limit, offset: page.offset, things: "calendars",
-            notices: arguments.notices
-        ) {
-            format.calendarList($0, matching: calendars.count)
+            of: sources, limit: page.limit, offset: page.offset, things: "sources", notices: arguments.notices
+        ) { rows in
+            Format.json(["sources": .array(rows.map(Format.value))])
         }
     }
 
-    /// By name whatever its case, then by every other field shown, so that two calendars
-    /// tie only when their rows read the same and a page boundary falls in the same place
-    /// on the next call.
-    static func precedes(_ lhs: CalendarInfo, _ rhs: CalendarInfo) -> Bool {
-        let order = lhs.title.caseInsensitiveCompare(rhs.title)
-        if order != .orderedSame { return order == .orderedAscending }
-        return (lhs.title, lhs.sourceName, lhs.isWritable ? 0 : 1, lhs.isDefaultForNewEvents ? 0 : 1)
-            < (rhs.title, rhs.sourceName, rhs.isWritable ? 0 : 1, rhs.isDefaultForNewEvents ? 0 : 1)
+    private func listCalendars(_ arguments: Arguments) async throws -> String {
+        let page = try arguments.page(
+            defaultLimit: Configuration.defaultCalendarLimit, limits: Configuration.calendarLimitRange)
+        let list = try await store.calendars()
+        let calendars = list.calendars.sorted {
+            ($0.title.lowercased(), $0.calendarIdentifier) < ($1.title.lowercased(), $1.calendarIdentifier)
+        }
+        return ToolStandard.page(
+            of: calendars, limit: page.limit, offset: page.offset, things: "calendars", notices: arguments.notices
+        ) { rows in
+            Format.json([
+                "defaultCalendarForNewEvents": Format.text(list.defaultCalendarForNewEvents),
+                "calendars": .array(rows.map { Format.value($0) }),
+            ])
+        }
+    }
+
+    private func createCalendar(_ arguments: Arguments) async throws -> String {
+        let created = try await store.createCalendar(
+            title: try arguments.requiredString("title"),
+            sourceIdentifier: try arguments.requiredString("sourceIdentifier"),
+            color: try arguments.color("color"))
+        return Format.json(Format.value(created))
+    }
+
+    private func updateCalendar(_ arguments: Arguments) async throws -> String {
+        let identifier = try arguments.requiredString("calendarIdentifier")
+        let changes = CalendarChanges(title: try arguments.optionalString("title"), color: try arguments.color("color"))
+        guard !changes.isEmpty else { throw ToolError.nothingToUpdate }
+        return Format.json(Format.value(try await store.updateCalendar(calendarIdentifier: identifier, changes: changes)))
+    }
+
+    private func deleteCalendar(_ arguments: Arguments) async throws -> String {
+        let identifier = try arguments.requiredString("calendarIdentifier")
+        guard try arguments.bool("confirm") else {
+            throw ToolError.confirmationRequired(action: "Deleting a calendar and every event in it")
+        }
+        let removed = try await store.deleteCalendar(calendarIdentifier: identifier)
+        return Format.json(["removed": Format.value(removed)])
+    }
+
+    private func refreshSources() async throws -> String {
+        try await store.refreshSources()
+        return Format.json(["refreshSourcesIfNecessary": "requested"])
     }
 
     // MARK: Search
 
-    /// The stretch of time a search covers. `upper` is the first instant past it, because
-    /// `to_date` is included: a plain day runs to the end of that day.
+    /// The stretch of time a search covers.
     struct SearchRange {
         var lower: Date
-        /// `nil` when the search has no end: `from_date` alone, or no date at all.
+        /// `nil` when the search has no end.
         var upper: Date?
-        /// Both as echoed in the result's header.
-        var lowerText: String
-        var upperText: String
-        /// `to_date` alone: the range starts as far back as one call looks, so earlier
+        /// `endDate` alone: the range starts as far back as one call looks, so earlier
         /// events exist that were never looked at.
         var startsAtTheReach = false
     }
 
-    private func searchRange(from: ParsedDate?, to: ParsedDate?) throws -> SearchRange {
-        func text(_ date: ParsedDate) -> String {
-            DateParsing.roundTrip(date.date, isAllDay: date.isDateOnly, calendar: calendar)
+    /// The first instant past `endDate`, which is included at the precision written: a
+    /// plain day runs to its end, and a moment takes the events that start on it.
+    private func inclusiveEnd(_ arguments: Arguments) throws -> Date? {
+        guard let text = try arguments.optionalString("endDate"), let end = try arguments.optionalDate("endDate") else {
+            return nil
         }
-        let upper = to.map { to in
-            to.isDateOnly
-                ? calendar.date(byAdding: .day, value: 1, to: to.date) ?? to.date
-                // One second past a moment includes an event that starts exactly on it.
-                : to.date.addingTimeInterval(1)
-        }
-        switch (from, upper) {
-        case (let from?, let upper?):
-            guard upper > from.date else { throw ToolError.rangeEndsBeforeItStarts }
-            return SearchRange(
-                lower: from.date, upper: upper, lowerText: text(from), upperText: to.map(text) ?? "")
-        case (let from?, nil):
-            return SearchRange(lower: from.date, upper: nil, lowerText: text(from), upperText: "onwards")
-        case (nil, let upper?):
-            // The range starts on a whole day, the first one that lies inside one call's
-            // reach, so that the `to_date` the result names for looking further back ends
-            // exactly where this range begins, whatever time of day `to_date` carried.
-            let furthest =
-                calendar.date(byAdding: .day, value: -Configuration.longestScanDays, to: upper) ?? upper
-            let dayStart = calendar.startOfDay(for: furthest)
-            let lower =
-                dayStart == furthest
-                ? furthest : calendar.date(byAdding: .day, value: 1, to: dayStart) ?? furthest
-            return SearchRange(
-                lower: lower, upper: upper,
-                lowerText: DateParsing.roundTrip(lower, isAllDay: true, calendar: calendar),
-                upperText: to.map(text) ?? "", startsAtTheReach: true)
+        return DateParsing.isDay(text)
+            ? calendar.date(byAdding: .day, value: 1, to: end) ?? end : end.addingTimeInterval(1)
+    }
+
+    /// `end` is the first instant past the range.
+    private func searchRange(start: Date?, end: Date?) throws -> SearchRange {
+        switch (start, end) {
+        case (let start?, let end?):
+            guard end > start else { throw ToolError.rangeEndsBeforeItStarts }
+            return SearchRange(lower: start, upper: end)
+        case (let start?, nil):
+            return SearchRange(lower: start, upper: nil)
+        case (nil, let end?):
+            let lower = calendar.date(byAdding: .day, value: -Configuration.longestScanDays, to: end) ?? end
+            return SearchRange(lower: lower, upper: end, startsAtTheReach: true)
         case (nil, nil):
-            let today = calendar.startOfDay(for: now())
-            return SearchRange(
-                lower: today, upper: nil,
-                lowerText: DateParsing.roundTrip(today, isAllDay: true, calendar: calendar),
-                upperText: "onwards")
+            return SearchRange(lower: calendar.startOfDay(for: now()), upper: nil)
         }
     }
 
@@ -203,35 +242,31 @@ public struct CalendarTools: ToolHandler {
     }
 
     /// A total order, so that no two events tie and a page boundary falls in the same
-    /// place on the next call. EventKit promises no order of its own.
+    /// place on the next call. EventKit promises no order of its own
+    /// (`EKEventStore.eventsMatchingPredicate:`).
     static func precedes(_ lhs: EventSummary, _ rhs: EventSummary) -> Bool {
-        (lhs.start, lhs.end, lhs.title, lhs.calendarTitle, lhs.id.encoded)
-            < (rhs.start, rhs.end, rhs.title, rhs.calendarTitle, rhs.id.encoded)
+        let left = (lhs.id.occurrenceDate ?? .distantPast, lhs.id.eventIdentifier)
+        let right = (rhs.id.occurrenceDate ?? .distantPast, rhs.id.eventIdentifier)
+        return (lhs.startDate, lhs.endDate, left.0, left.1) < (rhs.startDate, rhs.endDate, right.0, right.1)
     }
 
     /// Walks the range one query at a time, oldest first, until it holds `needed` matches,
     /// the range ends, one call's reach is used up or the time budget runs out.
     ///
-    /// Each query returns every event that overlaps its span, so an event that runs across
-    /// a boundary comes back twice. It is kept only by the piece it starts in (or by the
-    /// first piece, when it began before the range), which also keeps the pieces in order:
-    /// joined end to end they are sorted by start.
-    ///
-    /// `query` and `calendarTitles` are matched here, not in the store, so the tests reach
-    /// both. An empty `calendarTitles` means every calendar.
+    /// `predicateForEvents(withStart:end:calendars:)` shortens a range longer than four
+    /// years to its first four (`EKEventStore.h`), hence the pieces. Each query returns
+    /// every event that overlaps its span, so an event that runs across a boundary comes
+    /// back twice. It is kept only by the piece it starts in (or by the first piece, when it
+    /// began before the range), which also keeps the pieces in order.
     private func scan(
-        _ range: SearchRange, query: String?, calendarTitles: [String], needed: Int
+        _ range: SearchRange, query: String?, calendarIdentifiers: [String]?, needed: Int
     ) async throws -> Scan {
-        let wanted = Set(calendarTitles)
         func matches(_ event: EventSummary) -> Bool {
-            guard wanted.isEmpty || wanted.contains(event.calendarTitle) else { return false }
             guard let query else { return true }
             return [event.title, event.location, event.notes].compactMap { $0 }
                 .contains { $0.localizedCaseInsensitiveContains(query) }
         }
-        let reach =
-            calendar.date(byAdding: .day, value: Configuration.longestScanDays, to: range.lower)
-            ?? range.lower
+        let reach = calendar.date(byAdding: .day, value: Configuration.longestScanDays, to: range.lower) ?? range.lower
         let stop = range.upper.map { min($0, reach) } ?? reach
         let outOfTime = ContinuousClock.now + scanBudget
 
@@ -245,14 +280,13 @@ public struct CalendarTools: ToolHandler {
             }
             let pieceStart = scan.reached
             let pieceEnd = min(
-                calendar.date(byAdding: .day, value: Configuration.scanChunkDays, to: pieceStart) ?? stop,
-                stop)
-            let piece = try await store.search(from: pieceStart, to: pieceEnd)
+                calendar.date(byAdding: .day, value: Configuration.scanChunkDays, to: pieceStart) ?? stop, stop)
+            let piece = try await store.events(
+                startDate: pieceStart, endDate: pieceEnd, calendarIdentifiers: calendarIdentifiers)
             scan.examined += piece.count
             scan.found += piece.filter { event in
-                guard event.start < pieceEnd, matches(event) else { return false }
-                return pieceStart == range.lower
-                    ? (event.start >= pieceStart || event.end > pieceStart) : event.start >= pieceStart
+                guard event.startDate < pieceEnd, matches(event) else { return false }
+                return pieceStart == range.lower ? true : event.startDate >= pieceStart
             }.sorted(by: Self.precedes)
             scan.reached = pieceEnd
             if scan.found.count >= needed { break }
@@ -266,33 +300,26 @@ public struct CalendarTools: ToolHandler {
     }
 
     private func search(_ arguments: Arguments) async throws -> String {
-        let range = try searchRange(
-            from: try arguments.optionalDate("from_date"), to: try arguments.optionalDate("to_date"))
+        let range = try searchRange(start: try arguments.optionalDate("startDate"), end: try inclusiveEnd(arguments))
         let query = try arguments.optionalString("query")
-        let titles = try arguments.stringArray("calendars")
-        let page = try arguments.page(
-            defaultLimit: Configuration.defaultSearchLimit, limits: Configuration.searchLimitRange)
-        // A name that matches no calendar would otherwise narrow the search to nothing, or
-        // be dropped beside one that matches, and either reads as an answer.
-        if !titles.isEmpty {
-            let available = try await store.calendars().map(\.title)
-            if let unknown = titles.first(where: { !available.contains($0) }) {
-                throw ToolError.calendarNotFound(
-                    title: unknown, available: available.sorted(), writableOnly: false)
+        let identifiers = try arguments.stringArray("calendarIdentifiers")
+        let page = try arguments.page(defaultLimit: Configuration.defaultSearchLimit, limits: Configuration.searchLimitRange)
+        // An identifier that names no calendar would otherwise narrow the search to nothing,
+        // which reads as an answer.
+        if let identifiers {
+            let known = Set(try await store.calendars().calendars.map(\.calendarIdentifier))
+            if let unknown = identifiers.first(where: { !known.contains($0) }) {
+                throw ToolError.calendarNotFound(unknown)
             }
         }
 
         // One more than the page holds, so that a full page can say whether more exist.
         let scan = try await scan(
-            range, query: query, calendarTitles: titles, needed: page.offset + page.limit + 1)
+            range, query: query, calendarIdentifiers: identifiers?.isEmpty == true ? nil : identifiers,
+            needed: page.offset + page.limit + 1)
         let found = scan.found.count
-        // The exact place the scan got to: a plain day when it stopped on one, else the
-        // minute, so that the call that continues leaves no gap.
-        let reachedDay = DateParsing.roundTrip(
-            scan.reached, isAllDay: calendar.startOfDay(for: scan.reached) == scan.reached,
-            calendar: calendar)
+        let reached = format.date(scan.reached).stringValue ?? ""
 
-        // What stopped the scan short of the range, if anything did.
         var stopped: [String] = []
         switch scan.end {
         case .rangeCovered, .pageFilled:
@@ -300,220 +327,201 @@ public struct CalendarTools: ToolHandler {
         case .reachExhausted:
             stopped.append(
                 Notice.scanStopped(
-                    after: scan.examined, things: "events",
-                    narrowBy: "from_date=\(reachedDay) for the events from then on"))
+                    after: scan.examined, things: "events", narrowBy: "startDate=\(reached) for the events from then on"))
         case .outOfTime:
             stopped.append(
                 Notice.partial(
-                    after: scan.examined, things: "events",
-                    narrowBy: "from_date=\(reachedDay) for the events from then on"))
+                    after: scan.examined, things: "events", narrowBy: "startDate=\(reached) for the events from then on"))
         }
         if range.startsAtTheReach {
-            let dayBefore = calendar.date(byAdding: .day, value: -1, to: range.lower) ?? range.lower
+            // The last second before the range, so the call that continues leaves no gap.
+            let lower = format.date(range.lower.addingTimeInterval(-1)).stringValue ?? ""
             stopped.append(
                 Notice.scanStopped(
-                    after: scan.examined, things: "events",
-                    narrowBy: "to_date=\(DateParsing.roundTrip(dayBefore, isAllDay: true, calendar: calendar))"
-                        + " for the events before \(range.lowerText)"))
+                    after: scan.examined, things: "events", narrowBy: "endDate=\(lower) for the events before it"))
         }
-
-        let summary: String
-        switch scan.end {
-        case .rangeCovered: summary = Format.plural(found, "event")
-        case .pageFilled: summary = "at least \(Format.plural(found, "event"))"
-        case .reachExhausted, .outOfTime: summary = "\(Format.plural(found, "event")) so far"
-        }
-        let whenEmpty = Format.nothing(
-            scan.end == .rangeCovered
-                ? "No events in this range." : "No events in the part of the range that was looked at.",
-            matching: found)
 
         return ToolStandard.fitting(page.limit) { size in
             let rows = Array(scan.found.dropFirst(page.offset).prefix(size))
-            let position: String?
-            switch scan.end {
-            case .rangeCovered:
-                position = Notice.page(offset: page.offset, count: rows.count, total: found, things: "events")
-            case .pageFilled:
-                position = Notice.page(offset: page.offset, count: rows.count, total: nil, things: "events")
-            case .reachExhausted, .outOfTime:
-                position = Notice.page(
-                    offset: page.offset, count: rows.count, total: found,
-                    things: "events found before the scan stopped")
-            }
-            let rendered = format.searchResults(
-                rows, summary: summary, range: "\(range.lowerText) → \(range.upperText)",
-                calendarTitles: titles, rangeStart: range.lower, whenEmpty: whenEmpty)
+            let position: String? =
+                switch scan.end {
+                case .rangeCovered:
+                    Notice.page(offset: page.offset, count: rows.count, total: found, things: "events")
+                case .pageFilled:
+                    Notice.page(offset: page.offset, count: rows.count, total: nil, things: "events")
+                case .reachExhausted, .outOfTime:
+                    Notice.page(
+                        offset: page.offset, count: rows.count, total: found,
+                        things: "events found before the scan stopped")
+                }
+            var clipped: [String] = []
+            let rendered = Format.json([
+                "startDate": format.date(range.lower), "endDate": format.date(range.upper),
+                "timeZone": .string(calendar.timeZone.identifier),
+                "events": .array(rows.map { format.row($0, clipped: &clipped) }),
+            ])
             return ToolStandard.withNotices(
                 arguments.notices + [position].compactMap { $0 } + stopped
-                    + Format.clipNotices(rendered.clippedFields),
-                rendered.text)
+                    + Format.clipNotices(clipped, tool: ToolCatalog.getName),
+                rendered)
         }
     }
 
     // MARK: One event
 
+    /// The event `eventIdentifier` (and `occurrenceDate`) or `calendarItemExternalIdentifier`
+    /// names. An external identifier can match more than one event (`EKCalendarItem.h`
+    /// lists when), and then the caller is told which ones to choose from.
+    private func lookUp(_ arguments: Arguments) async throws -> EventRecord {
+        let external = try arguments.optionalString("calendarItemExternalIdentifier")
+        let identifier = try arguments.optionalString("eventIdentifier")
+        guard (external == nil) != (identifier == nil) else {
+            throw ToolError.badArgument(
+                name: "eventIdentifier", reason: "pass either eventIdentifier or calendarItemExternalIdentifier")
+        }
+        guard let external else {
+            let id = try arguments.eventID()
+            guard let event = try await store.event(id) else { throw ToolError.eventNotFound(id) }
+            return event
+        }
+        let matches = try await store.events(externalIdentifier: external)
+        guard matches.count == 1, let event = matches.first else {
+            guard !matches.isEmpty else {
+                throw ToolError.eventNotFound(EventID(eventIdentifier: external))
+            }
+            let listed = matches.prefix(3).map {
+                "\(ToolStandard.echo($0.id.eventIdentifier)) in \(ToolStandard.echo($0.calendar.title))"
+            }
+            throw ToolError.badArgument(
+                name: "calendarItemExternalIdentifier",
+                reason: "\(matches.count) events share it; read one by eventIdentifier: \(listed.joined(separator: "; "))\(matches.count > 3 ? " and \(matches.count - 3) more" : "")")
+        }
+        return event
+    }
+
     private func get(_ arguments: Arguments) async throws -> String {
-        let id = EventID.decode(try arguments.requiredString("id"))
         let attendeePage = try arguments.page(
             defaultLimit: Configuration.defaultAttendeeLimit, limits: Configuration.attendeeLimitRange)
         let window = try arguments.window()
-        guard let event = try await store.fetch(id: id) else {
-            throw ToolError.notFound(id: id.encoded)
-        }
+        let event = try await lookUp(arguments)
 
-        // By name, because EventKit documents no order a second page could rely on.
-        let attendees = event.attendees.sorted { ($0.name, $0.status) < ($1.name, $1.status) }
+        // By name, then address: EventKit documents no order a second page could rely on.
+        let attendees = event.attendees.sorted { ($0.name ?? "", $0.url) < ($1.name ?? "", $1.url) }
         let listed = Array(attendees.dropFirst(attendeePage.offset).prefix(attendeePage.limit))
-        let record = format.detail(event, attendees: listed, now: now())
+        let record = Format.json(format.value(event, attendees: listed))
 
         var notices = arguments.notices
         if let position = Notice.page(
-            offset: attendeePage.offset, count: listed.count, total: attendees.count,
-            things: "attendees")
+            offset: attendeePage.offset, count: listed.count, total: attendees.count, things: "attendees")
         {
             notices.append(position)
         }
         return ToolStandard.fitting(window.maxCharacters) { size in
             let part = ToolStandard.window(
-                of: record, characterOffset: window.characterOffset, maxCharacters: size,
-                label: "Event")
+                of: record, characterOffset: window.characterOffset, maxCharacters: size, label: "Event")
             return ToolStandard.withNotices(notices + [part.notice].compactMap { $0 }, part.text)
         }
     }
 
     // MARK: Writes
 
+    /// Every property an event write can set, read from the arguments. `isUpdate` decides
+    /// whether a text property may be emptied.
+    private func changes(_ arguments: Arguments) throws -> EventChanges {
+        var changes = EventChanges()
+        changes.calendarIdentifier = try arguments.optionalString("calendarIdentifier")
+        changes.title = try arguments.requiredEdit("title") { try Self.text($0, "title") }
+        changes.startDate = try arguments.requiredEdit("startDate") { try arguments.dateValue($0, "startDate") }
+        changes.endDate = try arguments.requiredEdit("endDate") { try arguments.dateValue($0, "endDate") }
+        changes.isAllDay = try arguments.requiredEdit("isAllDay") { try Arguments.boolValue($0, "isAllDay") }
+        changes.timeZone = try arguments.timeZoneEdit("timeZone")
+        changes.location = try arguments.stringEdit("location")
+        changes.structuredLocation = try arguments.structuredLocationEdit("structuredLocation")
+        changes.url = try arguments.urlEdit("url")
+        changes.notes = try arguments.stringEdit("notes")
+        changes.availability = try arguments.requiredEdit("availability") {
+            try Arguments.member(try Self.text($0, "availability"), of: EventKitNames.availability, argument: "availability")
+        }
+        changes.alarms = try arguments.alarmsEdit("alarms")
+        changes.recurrenceRules = try arguments.recurrenceRulesEdit("recurrenceRules")
+        return changes
+    }
+
+    private static func text(_ raw: Value, _ name: String) throws -> String {
+        guard let text = raw.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            throw ToolError.badArgument(name: name, reason: "text was expected")
+        }
+        return text
+    }
+
+    /// The calendar a write names has to exist and accept changes: EventKit's own error for
+    /// a read-only calendar does not say which one.
+    private func requireWritable(_ identifier: String) async throws {
+        guard let target = try await store.calendars().calendars.first(where: { $0.calendarIdentifier == identifier })
+        else { throw ToolError.calendarNotFound(identifier) }
+        guard target.allowsContentModifications else { throw ToolError.calendarReadOnly(title: target.title) }
+    }
+
+    private func receipt(_ event: EventRecord, changed: [String]? = nil) -> String {
+        let rendered = format.receipt(event, changed: changed)
+        return ToolStandard.withNotices(Format.clipNotices(rendered.clipped, tool: ToolCatalog.getName), rendered.text)
+    }
+
     private func create(_ arguments: Arguments) async throws -> String {
-        let target = try await resolveCalendar(
-            title: try arguments.requiredString("calendar"),
-            account: try arguments.optionalString("account"))
-
-        let start = try arguments.requiredDate("start")
-        let end = try arguments.requiredDate("end")
-        guard end.date > start.date else { throw ToolError.endBeforeStart }
-
-        var draft = EventDraft(
-            calendar: target,
-            title: try arguments.requiredString("title"),
-            start: start.date,
-            end: end.date,
-            // All-day is inferred from the input rather than carried as a separate flag:
-            // two sources of truth for the same fact drift apart.
-            isAllDay: start.isDateOnly && end.isDateOnly)
-        draft.location = try arguments.optionalString("location")
-        draft.notes = try arguments.optionalString("notes")
-        draft.url = try arguments.optionalURL("url")
-        draft.alarmOffsetsMinutes = try arguments.alarms("alarms") ?? []
-
-        return format.created(try await store.create(draft), now: now())
+        let changes = try changes(arguments)
+        for required in ["title", "startDate", "endDate"] where !changes.changedFields.contains(required) {
+            throw ToolError.missingArgument(required)
+        }
+        if let identifier = changes.calendarIdentifier { try await requireWritable(identifier) }
+        return receipt(try await store.createEvent(changes))
     }
 
     private func update(_ arguments: Arguments) async throws -> String {
-        let id = EventID.decode(try arguments.requiredString("id"))
+        let id = try arguments.eventID()
         let span = try arguments.span()
-
-        var changes = EventChanges()
-        changes.title = try arguments.stringEdit("title")
-        // An event keeps a title: there is nothing to empty it to, and saying it changed
-        // when the store left it alone would be a false receipt.
-        if changes.title == .cleared {
-            throw ToolError.badArgument(name: "title", reason: "it is empty; an event needs a title")
+        let changes = try changes(arguments)
+        guard !changes.isEmpty else { throw ToolError.nothingToUpdate }
+        guard let existing = try await store.event(id) else { throw ToolError.eventNotFound(id) }
+        guard existing.calendar.allowsContentModifications else {
+            throw ToolError.calendarReadOnly(title: existing.calendar.title)
         }
-        changes.start = try arguments.dateEdit("start")
-        changes.end = try arguments.dateEdit("end")
-        let calendarTitle = try arguments.optionalString("calendar")
-        let account = try arguments.optionalString("account")
-        if account != nil, calendarTitle == nil { throw ToolError.accountWithoutCalendar }
-        changes.location = try arguments.stringEdit("location")
-        changes.notes = try arguments.stringEdit("notes")
-        changes.url = try arguments.urlEdit("url")
-        changes.alarmOffsetsMinutes = try arguments.alarmEdit("alarms")
-
-        let existing = try await requireEditable(id)
-        guard !changes.isEmpty || calendarTitle != nil else { throw ToolError.nothingToUpdate }
-
-        if let calendarTitle {
-            // A repeating event's calendar belongs to the whole series, and EventKit cannot
-            // hold one occurrence in a different calendar from the rest, so the move is
-            // refused rather than guessed at.
-            guard !existing.isRecurring else {
-                throw ToolError.cannotMoveRecurringEvent(title: existing.title)
-            }
-            changes.calendar = try await resolveCalendar(title: calendarTitle, account: account)
-        }
-
-        // Checked against the values that will actually apply, so moving only the start
-        // past an unchanged end is caught.
-        let resultingStart = if case .set(let value) = changes.start { value } else { existing.start }
-        let resultingEnd = if case .set(let value) = changes.end { value } else { existing.end }
-        guard resultingEnd > resultingStart else { throw ToolError.endBeforeStart }
-
-        let updated = try await store.update(id: id, changes: changes, span: span)
-        return format.updated(updated, fields: changes.changedFields, span: span)
+        if let identifier = changes.calendarIdentifier { try await requireWritable(identifier) }
+        let updated = try await store.updateEvent(id, changes: changes, span: span)
+        return receipt(updated, changed: changes.changedFields)
     }
 
     private func delete(_ arguments: Arguments) async throws -> String {
-        let id = EventID.decode(try arguments.requiredString("id"))
+        let id = try arguments.eventID()
         let span = try arguments.span()
         let confirmed = try arguments.bool("confirm")
-        _ = try await requireEditable(id)
-
-        guard confirmed else {
-            throw ToolError.confirmationRequired(action: "Deleting an event")
+        guard let existing = try await store.event(id) else { throw ToolError.eventNotFound(id) }
+        guard existing.calendar.allowsContentModifications else {
+            throw ToolError.calendarReadOnly(title: existing.calendar.title)
         }
-        let removed = try await store.delete(id: id, span: span)
-        return ToolStandard.fitting(Configuration.deletedRecordCharacters) {
-            format.deleted(removed, span: span, maxCharacters: $0)
+        guard confirmed else { throw ToolError.confirmationRequired(action: "Deleting an event") }
+        let removed = try await store.deleteEvent(id, span: span)
+        let record = Format.json(["removed": format.value(removed, attendees: removed.attendees)])
+        return ToolStandard.fitting(Configuration.deletedRecordCharacters) { size in
+            let shown = ToolStandard.window(of: record, characterOffset: 0, maxCharacters: size).text
+            let notices = shown.count < record.count ? [Notice.cutForGood(limit: shown.count, total: record.count)] : []
+            return ToolStandard.withNotices(notices, shown)
         }
-    }
-
-    /// The one writable calendar that `title`, and `account` when given, name.
-    ///
-    /// Two accounts can each hold a calendar of one name (an iCloud "Home" beside an
-    /// Exchange one). Writing into whichever came first would put the event where nobody
-    /// looks, and checking one calendar while the store writes another would check nothing,
-    /// so a shared name is refused until an account breaks the tie, and the store is handed
-    /// the pair. Resolved here rather than in the store so the error can list what is
-    /// actually available, and so every refusal is reachable from the tests.
-    private func resolveCalendar(title: String, account: String?) async throws -> CalendarName {
-        let available = try await store.calendars()
-        let named = available.filter { $0.title == title }
-        guard !named.isEmpty else {
-            throw ToolError.calendarNotFound(
-                title: title, available: available.filter(\.isWritable).map(\.title).sorted(),
-                writableOnly: true)
-        }
-        let accounts = Array(Set(named.map(\.sourceName))).sorted()
-        let matches = account.map { account in named.filter { $0.sourceName == account } } ?? named
-        guard let target = matches.first else {
-            throw ToolError.accountNotFound(title: title, account: account ?? "", accounts: accounts)
-        }
-        guard matches.count == 1 else {
-            // Two of one name in one account: no account argument can tell them apart.
-            if Set(matches.map(\.sourceName)).count == 1 {
-                throw ToolError.calendarIndistinguishable(title: title, account: target.sourceName)
-            }
-            throw ToolError.calendarAmbiguous(title: title, accounts: accounts)
-        }
-        guard target.isWritable else { throw ToolError.calendarReadOnly(title: title) }
-        return CalendarName(title: target.title, account: target.sourceName)
-    }
-
-    /// Loads the event and checks the one thing that still gates a write: the calendar
-    /// it lives in has to accept writes at all.
-    private func requireEditable(_ id: EventID) async throws -> EventDetail {
-        guard let event = try await store.fetch(id: id) else {
-            throw ToolError.notFound(id: id.encoded)
-        }
-        guard event.calendarIsWritable else {
-            throw ToolError.calendarReadOnly(title: event.calendarTitle)
-        }
-        return event
     }
 
     static var binaryPath: String {
-        CommandLine.arguments.first.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
-            ?? "(unknown)"
+        CommandLine.arguments.first.map { URL(fileURLWithPath: $0).standardizedFileURL.path } ?? "(unknown)"
+    }
+}
+
+extension CalendarAuthorization {
+    /// `EKAuthorizationStatus` by its Swift case name.
+    var name: String {
+        switch self {
+        case .notDetermined: "notDetermined"
+        case .restricted: "restricted"
+        case .denied: "denied"
+        case .writeOnly: "writeOnly"
+        case .fullAccess: "fullAccess"
+        }
     }
 }

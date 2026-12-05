@@ -8,44 +8,52 @@ public enum CalendarMCPServer {
     /// Returned from `initialize`. It carries what per-tool descriptions cannot state
     /// once: the id workflow, that results come in pages, and where policy actually lives.
     public static let instructions = """
-        Access to the macOS Calendar app through EventKit.
+        Access to the macOS Calendar app through EventKit, Apple's calendar framework.
 
-        Workflow: calendar_search_events first, then use the id it returns. Occurrences of a \
-        repeating series share one EventKit identifier, so an occurrence id also encodes \
-        its start time — it cannot be shortened or reconstructed by hand. Identifiers can \
-        change when an account resynchronises.
+        EVERY NAME IS EVENTKIT'S. Arguments and results use EventKit's property names and \
+        values: EKEvent's startDate, endDate, isAllDay, timeZone, availability, alarms and \
+        recurrenceRules; enumerations by their Swift case names (busy, weekly, \
+        futureEvents); dates in ISO 8601; alarm offsets in seconds. Results are JSON, and \
+        a property EventKit holds as nil is null.
 
-        RESULTS COME IN PAGES. calendar_search_events and calendar_list_calendars return one page of rows, \
-        and calendar_get_event one window of an event's record with one page of its attendees. \
-        When something exists that a result does not hold, its first lines say how much \
-        there is and the exact arguments that return the rest: limit and offset for rows, \
-        character_offset and max_characters for a long record. A limit, an offset or a \
-        window size outside its range is moved to the nearest allowed value, and the first \
-        lines say which one was used. A search row clips a long title, calendar name or \
-        location and leaves out notes and attendees; calendar_get_event has them. An argument a \
-        tool does not take is refused, not ignored.
+        Workflow: calendar_list_calendars gives each calendar's calendarIdentifier, which \
+        writes and searches take. calendar_search_events gives each event's eventIdentifier; \
+        for an occurrence of a repeating event it also gives occurrenceDate, because every \
+        occurrence shares one eventIdentifier. Pass both to address that occurrence, and \
+        span=futureEvents to reach the later ones too. EventKit can change an identifier \
+        when an event moves calendar or an account resynchronises: search again rather \
+        than reuse an old one. calendarItemExternalIdentifier is the server's own and the \
+        same on every device.
 
-        calendar_search_events takes from_date and to_date, both included; with neither it starts \
-        today. One call looks at no more than \(Configuration.longestScanDays) days, oldest \
-        first, and stops when its page is full. When it stops before the end of the range \
-        it says how far it got and the from_date that continues from there.
+        RESULTS COME IN PAGES. Listings return one page of rows, and calendar_get_event one \
+        window of an event's JSON with one page of its attendees. When something exists \
+        that a result does not hold, its first lines say how much there is and the exact \
+        arguments that return the rest: limit and offset for rows, character_offset and \
+        max_characters for a long record. A limit, an offset or a window outside its \
+        range is moved to the nearest allowed value, and the first lines say which one was \
+        used. An argument a tool does not take is refused, not ignored.
 
-        Dates accept three forms: 2026-08-12 (whole day), 2026-08-12T09:00 (local time), \
-        or 2026-08-12T09:00:00+02:00 (explicit offset). An event whose start and end are \
-        both plain days is all-day. A day or a time that does not exist, such as 30 \
-        February or a time the clocks skip, is refused, never moved to a nearby one.
+        calendar_search_events returns the events that overlap startDate to endDate (not \
+        included); with neither it starts at midnight today. One call looks at no more \
+        than \(Configuration.longestScanDays) days, oldest first, and stops when its page \
+        is full; when it stops early it says the startDate that continues.
 
-        EventKit cannot invite attendees and cannot create repeating events; both must be \
-        done in Calendar.app.
+        Dates take three ISO 8601 forms: 2026-08-12T09:00:00+02:00, 2026-08-12T09:00 (this \
+        Mac's time zone) and 2026-08-12 (midnight starting that day). A day or a time that \
+        does not exist is refused, never moved. An event whose timeZone is null is \
+        floating: it keeps its clock time in every zone.
 
-        Write tools answer with a short receipt, not the whole event. calendar_delete_event is permanent and requires confirm=true; \
-        its receipt is the only copy of what it removed, so read an event with long notes \
-        through calendar_get_event before deleting it.
+        EventKit cannot invite attendees or set an event's status: attendees, organizer \
+        and status are read only. To cancel an event, delete it.
+
+        Writes answer with a short receipt as EventKit stored the event. \
+        calendar_delete_event and calendar_delete_calendar are permanent and require \
+        confirm=true; deleting a calendar removes every event in it.
 
         EVERY CALL IS BOUNDED. A call that has not finished after \
         \(Configuration.callTimeout.components.seconds) seconds is abandoned and answered \
-        with an error saying so. A write abandoned that way may still go through: look the \
-        event up before repeating it.
+        with an error saying so. A write abandoned that way may still go through: look it \
+        up before repeating it.
 
         This server exposes the calendar's full capability. What may be used at any moment \
         is decided by the permission switches in the client, not by this code.

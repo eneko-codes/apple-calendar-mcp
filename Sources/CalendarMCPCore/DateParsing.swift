@@ -1,19 +1,6 @@
 import Foundation
 
-public struct ParsedDate: Sendable, Equatable {
-    public let date: Date
-    /// True when the caller wrote only a day. `calendar_create_event` uses this to decide
-    /// all-day: there is no separate flag, because two sources of truth for the same
-    /// fact drift apart.
-    public let isDateOnly: Bool
-
-    public init(date: Date, isDateOnly: Bool) {
-        self.date = date
-        self.isDateOnly = isDateOnly
-    }
-}
-
-/// Parsing and rendering of the three date forms this server accepts.
+/// Parsing of the three ISO 8601 forms this server accepts.
 ///
 /// Deliberately strict. A lenient parser that guesses at `10/08/2026` will one day read
 /// it as 8 October for a caller who meant 10 August, and a calendar server that silently
@@ -21,28 +8,26 @@ public struct ParsedDate: Sendable, Equatable {
 public enum DateParsing {
 
     public static let acceptedForms = """
-        - 2026-08-12                  a whole day, local time
-        - 2026-08-12T09:00            local time
-        - 2026-08-12T09:00:00+02:00   explicit offset
+        - 2026-08-12T09:00:00+02:00   with an offset (or Z)
+        - 2026-08-12T09:00            local time of this Mac
+        - 2026-08-12                  local midnight starting that day
         """
 
-    public static func parse(_ raw: String, argument: String, calendar: Calendar) throws
-        -> ParsedDate
-    {
+    public static func parse(_ raw: String, argument: String, calendar: Calendar) throws -> Date {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if let components = dayComponents(text) {
             guard let day = calendar.date(from: components),
                 exists(components, [.year, .month, .day], as: day, in: calendar)
             else { throw ToolError.nonexistentDate(argument: argument, value: text) }
-            return ParsedDate(date: calendar.startOfDay(for: day), isDateOnly: true)
+            return calendar.startOfDay(for: day)
         }
 
         if let components = localComponents(text) {
             guard let moment = calendar.date(from: components),
                 exists(components, [.year, .month, .day, .hour, .minute, .second], as: moment, in: calendar)
             else { throw ToolError.nonexistentDate(argument: argument, value: text) }
-            return ParsedDate(date: moment, isDateOnly: false)
+            return moment
         }
 
         // Only reached for a string carrying its own offset or Z suffix, where the
@@ -60,7 +45,7 @@ public enum DateParsing {
                 guard let day = dayComponents(String(text.prefix(10))), dayExists(day) else {
                     throw ToolError.nonexistentDate(argument: argument, value: text)
                 }
-                return ParsedDate(date: moment, isDateOnly: false)
+                return moment
             }
         }
 
@@ -84,6 +69,11 @@ public enum DateParsing {
         gregorian.timeZone = TimeZone(secondsFromGMT: 0) ?? gregorian.timeZone
         guard let day = gregorian.date(from: components) else { return false }
         return exists(components, [.year, .month, .day], as: day, in: gregorian)
+    }
+
+    /// Whether `text` is a plain day, `2026-08-12`, rather than a moment.
+    public static func isDay(_ text: String) -> Bool {
+        dayComponents(text.trimmingCharacters(in: .whitespacesAndNewlines)) != nil
     }
 
     /// `YYYY-MM-DD` and nothing else.
@@ -118,42 +108,5 @@ public enum DateParsing {
         day.minute = minute
         day.second = second
         return day
-    }
-
-    // MARK: Rendering
-
-    private static let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
-    private static let months = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ]
-
-    /// Hand-rolled rather than `DateFormatter` so output does not change shape with the
-    /// machine's locale. A model that has learned to read `Mon 10 Aug` should not be
-    /// handed `lun 10 ago` on a differently configured Mac.
-    public static func day(_ date: Date, calendar: Calendar) -> String {
-        let parts = calendar.dateComponents([.weekday, .day, .month], from: date)
-        let weekday = parts.weekday.map { weekdays[($0 - 1) % 7] } ?? "???"
-        let month = parts.month.map { months[($0 - 1) % 12] } ?? "???"
-        return String(format: "%@ %02d %@", weekday, parts.day ?? 0, month)
-    }
-
-    public static func dayWithYear(_ date: Date, calendar: Calendar) -> String {
-        let year = calendar.component(.year, from: date)
-        return "\(day(date, calendar: calendar)) \(year)"
-    }
-
-    public static func time(_ date: Date, calendar: Calendar) -> String {
-        let parts = calendar.dateComponents([.hour, .minute], from: date)
-        return String(format: "%02d:%02d", parts.hour ?? 0, parts.minute ?? 0)
-    }
-
-    /// `2026-08-12T09:00` — the form `calendar_create_event` accepts, so a delete can print a
-    /// recreate call that actually parses.
-    public static func roundTrip(_ date: Date, isAllDay: Bool, calendar: Calendar) -> String {
-        let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
-        let day = String(
-            format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
-        guard !isAllDay else { return day }
-        return day + String(format: "T%02d:%02d", parts.hour ?? 0, parts.minute ?? 0)
     }
 }
