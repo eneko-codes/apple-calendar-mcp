@@ -13,13 +13,17 @@ public enum Configuration {
     // no optional argument about `ToolStandard.usualPage` or less. `BoundsTests` renders a
     // full page of the widest ordinary rows of every listing to hold both to that.
 
-    /// A search row carries the event's id, which alone runs to some 95 characters, so a
-    /// page holds fewer rows than the other listings.
-    public static let searchLimitRange = 1...100
-    public static let defaultSearchLimit = 40
+    /// A search row is a JSON object of some 600 characters, so a page holds fewer rows
+    /// than the other listings.
+    public static let searchLimitRange = 1...60
+    public static let defaultSearchLimit = 15
 
-    public static let calendarLimitRange = 1...200
-    public static let defaultCalendarLimit = 50
+    /// A calendar row carries its identifier, colour, source and capabilities.
+    public static let calendarLimitRange = 1...80
+    public static let defaultCalendarLimit = 15
+
+    public static let sourceLimitRange = 1...200
+    public static let defaultSourceLimit = 50
 
     /// The attendees listed inside one `calendar_get_event` record.
     public static let attendeeLimitRange = 1...200
@@ -35,16 +39,6 @@ public enum Configuration {
 
     /// How much of a title or a location one search row shows. `calendar_get_event` has the rest.
     public static let rowFieldWidth = 80
-
-    /// How far from an event's start an alarm may be set, in days either side. An offset
-    /// outside it is refused.
-    public static let alarmReachDays = 366
-
-    /// `alarmReachDays` in minutes, the unit an alarm offset is read in.
-    public static let alarmMinutesRange = -(alarmReachDays * 1440)...(alarmReachDays * 1440)
-
-    /// How many names an error or a header lists before it counts the others.
-    public static let fewNames = 5
 
     // The search.
 

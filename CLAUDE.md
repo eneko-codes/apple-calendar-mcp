@@ -22,17 +22,21 @@ A local MCP server (Swift 6, stdio transport) exposing the macOS Calendar app th
 
 ## Apple frameworks
 
-[EventKit](https://developer.apple.com/documentation/eventkit) is the whole of it. Used: `EKEventStore` (authorisation, fetch, save, remove), `EKEvent`, `EKCalendar`, `EKAlarm`, `EKRecurrenceRule`/`EKRecurrenceEnd` (read only), `EKParticipant` (read only), `EKSpan`. Consent key: [`NSCalendarsFullAccessUsageDescription`](https://developer.apple.com/documentation/bundleresources/information-property-list/nscalendarsfullaccessusagedescription).
+[EventKit](https://developer.apple.com/documentation/eventkit) is the whole of it. Used: `EKEventStore` (authorisation, sources, calendars, fetch, save, remove, refresh), `EKSource`, `EKCalendar`, `EKEvent`, `EKStructuredLocation`, `EKAlarm`, `EKRecurrenceRule`/`EKRecurrenceEnd`/`EKRecurrenceDayOfWeek`, `EKParticipant` (read only), `EKSpan`. Consent key: [`NSCalendarsFullAccessUsageDescription`](https://developer.apple.com/documentation/bundleresources/information-property-list/nscalendarsfullaccessusagedescription).
 
-## Native surface not used
+## Native surface
 
-The framework offers more than this server exposes. Before proposing a tool, check it against this list rather than assuming.
+Every capability EventKit offers for events and calendars is a tool, named and typed as
+EventKit names and types it. Before proposing a tool, check it against what is left out
+and why:
 
-- `EKReminder` — reminders are a separate entity behind a separate permission.
-- `EKStructuredLocation` — a location object with a geofence. `event.location` is plain text here, which is why there is no location-based alarm.
-- `EKRecurrenceDayOfWeek`, and constructing an `EKRecurrenceRule` at all — recurrence is read and summarised, never written.
-- `EKVirtualConferenceDescriptor`/`EKVirtualConferenceProvider` — for an app that supplies conference links.
-- `EKParticipant` writes — EventKit cannot invite anyone; that is Calendar.app's job.
+- `EKReminder`: reminders are a separate entity, permission and server.
+- `EKParticipant` writes and `EKEvent.status` writes: EventKit has none.
+- Procedure alarms (`EKAlarm.url`): EventKit refuses to create or change them.
+- `EKVirtualConferenceProvider`: for an app extension that supplies conference rooms.
+- `EKEventStoreChangedNotification`: a request/response server has nowhere to deliver it.
+
+No route outside EventKit (AppleScript, Shortcuts, accessibility, the Calendar database).
 
 ## Commands
 
@@ -52,15 +56,17 @@ otool -P .build/release/apple-calendar-mcp | grep NSCalendarsFullAccessUsageDesc
 holds any other architecture. A universal build doubles the bundle for an architecture
 macOS 26 is the last release to support. Do not add an x86_64 slice.
 
-**How a tool keeps to the tool standard here.** Sizes are constants in `Configuration`, and the schemas, the descriptions, the instructions and `calendar_status` quote them by interpolation, never as literals; `VersionTests` holds the two figures the manifest states to them. `Arguments.int` moves a quantity (`limit`, `offset`, a window) into its range and collects the sentence that says so in `notices`; a wrong type, an argument the tool does not take, a date that does not exist and an alarm out of reach are refused. `calendar_list_calendars` sorts its rows into an order it states and goes through `ToolStandard.page`. `calendar_get_event` renders the whole record with one page of attendees and cuts it with `ToolStandard.window`. Both render through `ToolStandard.fitting`, so a tool never leans on the guard. `BoundsTests` holds every bound, notice and length to this: a new listing takes `limit` and `offset` through `Arguments.page` and gets an entry in its `listings`.
+**How a tool keeps to the tool standard here.** Sizes are constants in `Configuration`, and the schemas, the descriptions, the instructions and `calendar_status` quote them by interpolation, never as literals; `VersionTests` holds the two figures the manifest states to them. `Arguments.int` moves a quantity (`limit`, `offset`, a window) into its range and collects the sentence that says so in `notices`; a wrong type, an argument the tool does not take, a date that does not exist and an alarm out of reach are refused. `calendar_list_sources` and `calendar_list_calendars` sort their rows into an order they state and go through `ToolStandard.page`. `calendar_get_event` renders the whole record with one page of attendees and cuts it with `ToolStandard.window`. Both render through `ToolStandard.fitting`, so a tool never leans on the guard. `BoundsTests` holds every bound, notice and length to this: a new listing takes `limit` and `offset` through `Arguments.page` and gets an entry in its `listings`.
 
-**`calendar_search_events` pages at the source.** EventKit has no cursor, no order of its own, and silently shortens a query longer than four years (`EKEventStore.h`). So `CalendarTools.scan` walks the range in pieces of `Configuration.scanChunkDays`, oldest first, sorts each piece, and stops when the page is full, the range ends, `Configuration.longestScanDays` have been looked at or `Configuration.scanBudget` has run out. Which of the four it was decides the notice: an exact total, "more exist", `Notice.scanStopped` or `Notice.partial`, the last two with the `from_date` that continues. The store's `search` therefore answers for one piece, with every event of every calendar that overlaps it: it never pages and never filters. `scan` matches `query` and `calendars`, so the tests reach both.
+**`calendar_search_events` pages at the source.** EventKit has no cursor, no order of its own, and silently shortens a query longer than four years (`EKEventStore.h`). So `CalendarTools.scan` walks the range in pieces of `Configuration.scanChunkDays`, oldest first, sorts each piece, and stops when the page is full, the range ends, `Configuration.longestScanDays` have been looked at or `Configuration.scanBudget` has run out. Which of the four it was decides the notice: an exact total, "more exist", `Notice.scanStopped` or `Notice.partial`, the last two with the `startDate` (or `endDate`) that continues. The store's `events(startDate:endDate:calendarIdentifiers:)` therefore answers for one piece, with every event that overlaps it: it never pages. `scan` matches `query`, and the store passes `calendarIdentifiers` to EventKit's predicate.
 
-**A write names a calendar by title and account.** Two accounts can each hold a calendar of one name, so `CalendarTools.resolveCalendar` refuses a shared name until `account` says which, and hands the store the (title, account) pair to look up.
+**EventKit's names and types, everywhere.** `EventKitNames` holds the Swift case names of every enumeration the tools read or write; `SystemEventStore` maps them to EventKit and back, and the schemas offer them from the same lists. `Format` renders results as JSON keyed by EventKit property names; nothing rewrites a value EventKit holds, an all-day event's `endDate` included.
 
-**An all-day event's `end` is exclusive everywhere above the store**: the midnight after its last day, the form `calendar_create_event` takes. EventKit's documentation does not say which instant it holds, so `SystemEventStore` reads either form into that one and writes the last second of the last day.
+**Calendars and sources are named by identifier**, `calendarIdentifier` and `sourceIdentifier`, as EventKit names them; an occurrence by `eventIdentifier` and `occurrenceDate`.
 
-**Writes answer with a receipt, not the event.** `calendar_create_event` and `calendar_update_event` return the title, the time and the id; `calendar_delete_event` returns the record once, as `calendar_create_event` arguments, up to `Configuration.deletedRecordCharacters`, because nothing can read it afterwards.
+**What EventKit answers with an exception is refused first.** A recurrence interval or occurrence count of 0 and a week number out of range raise an Objective-C exception that Swift cannot catch (`EKRecurrenceRule.h`, `EKRecurrenceEnd.h`, `EKRecurrenceDayOfWeek.h`), so `Arguments.recurrenceRule` checks them.
+
+**Writes answer with a receipt, not the event.** `calendar_create_event` and `calendar_update_event` return the properties that identify and place the event as EventKit stored it; `calendar_delete_event` returns the record once, as `calendar_get_event` reads it, up to `Configuration.deletedRecordCharacters`, because nothing can read it afterwards.
 
 **Every call runs under `Deadline`**, which abandons it after `Configuration.callTimeout`. EventKit's queries are synchronous and cannot be cancelled, so an abandoned write may still land; the error says so.
 

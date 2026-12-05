@@ -5,16 +5,20 @@ import Foundation
 /// In-memory `EventStore` for the tests.
 ///
 /// Every fixture here is invented. The test suite must never reach a real calendar:
-/// see the hard rule in CLAUDE.md.
+/// see the data rule in CLAUDE.md.
 final class FakeEventStore: EventStore, @unchecked Sendable {
     var status: CalendarAuthorization
-    var calendarList: [CalendarInfo]
-    var events: [EventDetail]
+    var sourceList: [SourceRecord]
+    var calendarList: CalendarList
+    var records: [EventRecord]
     private(set) var deleted: [(id: EventID, span: EventSpan)] = []
-    private(set) var updated: [(id: EventID, span: EventSpan)] = []
+    private(set) var updated: [(id: EventID, changes: EventChanges, span: EventSpan)] = []
+    private(set) var created: [EventChanges] = []
+    private(set) var removedCalendars: [String] = []
+    private(set) var refreshes = 0
     private(set) var accessRequests = 0
-    /// The span of every query, in the order they were made.
-    private(set) var searches: [(from: Date, to: Date)] = []
+    /// The span and calendars of every query, in the order they were made.
+    private(set) var searches: [(startDate: Date, endDate: Date, calendars: [String]?)] = []
     /// Makes every query take this long, to stand in for a calendar that does not answer.
     var searchDelay: Duration?
     /// Makes the consent request fail with this error, as EventKit's may.
@@ -22,12 +26,15 @@ final class FakeEventStore: EventStore, @unchecked Sendable {
 
     init(
         status: CalendarAuthorization = .fullAccess,
-        calendars: [CalendarInfo] = Fixtures.calendars,
-        events: [EventDetail] = Fixtures.events
+        sources: [SourceRecord] = Fixtures.sources,
+        calendars: [CalendarRecord] = Fixtures.calendars,
+        defaultCalendar: String? = Fixtures.personal.calendarIdentifier,
+        events: [EventRecord] = Fixtures.events
     ) {
         self.status = status
-        self.calendarList = calendars
-        self.events = events
+        self.sourceList = sources
+        self.calendarList = CalendarList(calendars: calendars, defaultCalendarForNewEvents: defaultCalendar)
+        self.records = events
     }
 
     func authorization() -> CalendarAuthorization { status }
@@ -39,88 +46,149 @@ final class FakeEventStore: EventStore, @unchecked Sendable {
         return status
     }
 
-    func calendars() async throws -> [CalendarInfo] { calendarList }
+    func sources() async throws -> [SourceRecord] { sourceList.reversed() }
 
-    /// Like EventKit: every event of every calendar that overlaps the span, in no order a
-    /// caller may rely on. Reversed, so a test that passes proves the tool layer did the
-    /// sorting; unfiltered, so it proves the tool layer did the filtering.
-    func search(from: Date, to: Date) async throws -> [EventSummary] {
-        searches.append((from, to))
-        if let searchDelay { try? await Task.sleep(for: searchDelay) }
-        return events.filter { $0.start < to && ($0.end > from || $0.start >= from) }
-            .reversed().map {
-                EventSummary(
-                    id: $0.id, title: $0.title, start: $0.start, end: $0.end, isAllDay: $0.isAllDay,
-                    calendarTitle: $0.calendarTitle, location: $0.location, notes: $0.notes,
-                    isRecurring: $0.isRecurring)
-            }
+    func calendars() async throws -> CalendarList {
+        CalendarList(calendars: calendarList.calendars.reversed(), defaultCalendarForNewEvents: calendarList.defaultCalendarForNewEvents)
     }
 
-    func fetch(id: EventID) async throws -> EventDetail? {
-        events.first { $0.id == id }
-    }
-
-    func create(_ draft: EventDraft) async throws -> EventDetail {
-        let created = Fixtures.event(
-            id: "created-\(events.count + 1)",
-            title: draft.title, start: draft.start, end: draft.end,
-            calendarTitle: draft.calendar.title, calendarAccount: draft.calendar.account,
-            isAllDay: draft.isAllDay,
-            location: draft.location, notes: draft.notes, url: draft.url,
-            alarms: draft.alarmOffsetsMinutes)
-        events.append(created)
-        return created
-    }
-
-    func update(id: EventID, changes: EventChanges, span: EventSpan) async throws -> EventDetail {
-        guard let index = events.firstIndex(where: { $0.id == id }) else {
-            throw ToolError.notFound(id: id.encoded)
+    private func calendarIndex(_ identifier: String) throws -> Int {
+        guard let index = calendarList.calendars.firstIndex(where: { $0.calendarIdentifier == identifier }) else {
+            throw ToolError.calendarNotFound(identifier)
         }
-        let current = events[index]
+        return index
+    }
 
-        // No refusal of its own: the tests prove the tool layer refuses a move before it
-        // reaches the store.
-        let resultingCalendar =
-            changes.calendar ?? CalendarName(title: current.calendarTitle, account: current.calendarAccount)
+    func createCalendar(title: String, sourceIdentifier: String, color: ColorComponents?) async throws -> CalendarRecord {
+        guard let source = sourceList.first(where: { $0.sourceIdentifier == sourceIdentifier }) else {
+            throw ToolError.sourceNotFound(sourceIdentifier)
+        }
+        let record = Fixtures.calendar(
+            "cal-created-\(calendarList.calendars.count + 1)", title, source: source, color: color)
+        calendarList.calendars.append(record)
+        return record
+    }
 
-        updated.append((id, span))
-        func applied<T>(_ edit: FieldEdit<T>, _ fallback: T?) -> T? {
+    func updateCalendar(calendarIdentifier: String, changes: CalendarChanges) async throws -> CalendarRecord {
+        let index = try calendarIndex(calendarIdentifier)
+        if let title = changes.title { calendarList.calendars[index].title = title }
+        if let color = changes.color { calendarList.calendars[index].color = color }
+        return calendarList.calendars[index]
+    }
+
+    func deleteCalendar(calendarIdentifier: String) async throws -> CalendarRecord {
+        let index = try calendarIndex(calendarIdentifier)
+        removedCalendars.append(calendarIdentifier)
+        records.removeAll { $0.calendar.calendarIdentifier == calendarIdentifier }
+        return calendarList.calendars.remove(at: index)
+    }
+
+    func refreshSources() async throws { refreshes += 1 }
+
+    /// Like EventKit: every event that overlaps the span, in no order a caller may rely on.
+    /// Reversed, so a test that passes proves the tool layer did the sorting.
+    func events(startDate: Date, endDate: Date, calendarIdentifiers: [String]?) async throws -> [EventSummary] {
+        searches.append((startDate, endDate, calendarIdentifiers))
+        if let searchDelay { try? await Task.sleep(for: searchDelay) }
+        return records.filter { record in
+            guard record.startDate < endDate, record.endDate > startDate || record.startDate >= startDate else {
+                return false
+            }
+            return calendarIdentifiers.map { $0.contains(record.calendar.calendarIdentifier) } ?? true
+        }.reversed().map(Fixtures.summary(of:))
+    }
+
+    func event(_ id: EventID) async throws -> EventRecord? {
+        records.first { $0.id == id }
+    }
+
+    func events(externalIdentifier: String) async throws -> [EventRecord] {
+        records.filter { $0.calendarItemExternalIdentifier == externalIdentifier }
+    }
+
+    func createEvent(_ changes: EventChanges) async throws -> EventRecord {
+        created.append(changes)
+        let identifier = changes.calendarIdentifier ?? calendarList.defaultCalendarForNewEvents ?? ""
+        let calendar = calendarList.calendars.first { $0.calendarIdentifier == identifier }
+        var record = EventRecord(
+            id: EventID(eventIdentifier: "created-\(records.count + 1)"), title: "", startDate: .distantPast,
+            endDate: .distantPast, timeZone: Fixtures.timeZone.identifier,
+            calendar: CalendarReference(
+                calendarIdentifier: identifier, title: calendar?.title ?? "",
+                allowsContentModifications: calendar?.allowsContentModifications ?? false))
+        Self.apply(changes, to: &record)
+        if record.hasRecurrenceRules { record.id = EventID(eventIdentifier: record.id.eventIdentifier, occurrenceDate: record.startDate) }
+        records.append(record)
+        return record
+    }
+
+    func updateEvent(_ id: EventID, changes: EventChanges, span: EventSpan) async throws -> EventRecord {
+        guard let index = records.firstIndex(where: { $0.id == id }) else { throw ToolError.eventNotFound(id) }
+        updated.append((id, changes, span))
+        if let identifier = changes.calendarIdentifier,
+            let calendar = calendarList.calendars.first(where: { $0.calendarIdentifier == identifier })
+        {
+            records[index].calendar = CalendarReference(
+                calendarIdentifier: identifier, title: calendar.title,
+                allowsContentModifications: calendar.allowsContentModifications)
+        }
+        Self.apply(changes, to: &records[index])
+        return records[index]
+    }
+
+    func deleteEvent(_ id: EventID, span: EventSpan) async throws -> EventRecord {
+        guard let index = records.firstIndex(where: { $0.id == id }) else { throw ToolError.eventNotFound(id) }
+        deleted.append((id, span))
+        return records.remove(at: index)
+    }
+
+    private static func apply(_ changes: EventChanges, to record: inout EventRecord) {
+        func applied<T>(_ edit: FieldEdit<T>, _ current: T?) -> T? {
             switch edit {
-            case .unchanged: return fallback
+            case .unchanged: return current
             case .cleared: return nil
             case .set(let value): return value
             }
         }
-        let next = Fixtures.event(
-            id: current.id.seriesIdentifier,
-            title: applied(changes.title, current.title) ?? current.title,
-            start: applied(changes.start, current.start) ?? current.start,
-            end: applied(changes.end, current.end) ?? current.end,
-            calendarTitle: resultingCalendar.title, calendarAccount: resultingCalendar.account,
-            isAllDay: current.isAllDay,
-            location: applied(changes.location, current.location),
-            notes: applied(changes.notes, current.notes),
-            url: applied(changes.url, current.url),
-            alarms: applied(changes.alarmOffsetsMinutes, current.alarmOffsetsMinutes) ?? [],
-            isRecurring: current.isRecurring,
-            occurrenceStart: current.id.occurrenceStart,
-            attendees: current.attendees)
-        events[index] = next
-        return next
-    }
-
-    func delete(id: EventID, span: EventSpan) async throws -> EventDetail {
-        guard let index = events.firstIndex(where: { $0.id == id }) else {
-            throw ToolError.notFound(id: id.encoded)
+        record.title = applied(changes.title, record.title) ?? record.title
+        record.startDate = applied(changes.startDate, record.startDate) ?? record.startDate
+        record.endDate = applied(changes.endDate, record.endDate) ?? record.endDate
+        record.isAllDay = applied(changes.isAllDay, record.isAllDay) ?? record.isAllDay
+        record.timeZone = applied(changes.timeZone, record.timeZone)
+        if changes.location.isChanged {
+            record.location = applied(changes.location, record.location)
+            record.structuredLocation = record.location.map { StructuredLocation(title: $0) }
         }
-        deleted.append((id, span))
-        return events.remove(at: index)
+        if changes.structuredLocation.isChanged {
+            record.structuredLocation = applied(changes.structuredLocation, record.structuredLocation)
+            record.location = record.structuredLocation?.title
+        }
+        record.url = applied(changes.url, record.url)
+        record.notes = applied(changes.notes, record.notes)
+        record.availability = applied(changes.availability, record.availability) ?? record.availability
+        record.alarms = applied(changes.alarms, record.alarms) ?? []
+        record.recurrenceRules = applied(changes.recurrenceRules, record.recurrenceRules) ?? []
     }
 }
 
 struct ToolResult: Sendable {
     var text: String
     var isError: Bool
+
+    /// The JSON after the notices, parsed.
+    var json: [String: Any] {
+        let start = text.hasPrefix("{") ? text.startIndex : (text.range(of: "\n\n{")?.lowerBound).map { text.index($0, offsetBy: 2) }
+        guard let start, let data = String(text[start...]).data(using: .utf8),
+            let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return [:] }
+        return object
+    }
+
+    /// The notices before the JSON.
+    var notices: String {
+        guard !text.hasPrefix("{"), let end = text.range(of: "\n\n{") else { return "" }
+        return String(text[..<end.lowerBound])
+    }
 }
 
 /// One `tools/call` against a double, at the fixed instant of `Fixtures`.
@@ -129,14 +197,13 @@ func call(
     timeout: Duration = Configuration.callTimeout, scanBudget: Duration = Configuration.scanBudget
 ) async -> ToolResult {
     let tools = CalendarTools(
-        store: store, calendar: Fixtures.calendar, now: { Fixtures.now }, timeout: timeout,
-        scanBudget: scanBudget)
+        store: store, calendar: Fixtures.calendar, now: { Fixtures.now }, timeout: timeout, scanBudget: scanBudget)
     let result = await tools.handle(.init(name: name, arguments: arguments))
     return ToolResult(text: result.text, isError: result.isError)
 }
 
 enum Fixtures {
-    /// Fixed so "has this ended?" is decided by the fixtures, not by when the suite runs.
+    /// Fixed so dates render the same wherever the suite runs.
     static let timeZone = TimeZone(identifier: "America/New_York")!
 
     static var calendar: Calendar {
@@ -148,77 +215,74 @@ enum Fixtures {
     /// 2026-08-09 12:00 America/New_York.
     static let now = date(2026, 8, 9, 12, 0)
 
-    static func date(_ year: Int, _ month: Int, _ day: Int, _ hour: Int = 0, _ minute: Int = 0)
-        -> Date
-    {
+    static func date(_ year: Int, _ month: Int, _ day: Int, _ hour: Int = 0, _ minute: Int = 0) -> Date {
         calendar.date(
-            from: DateComponents(
-                timeZone: timeZone, year: year, month: month, day: day, hour: hour, minute: minute)
-        )!
+            from: DateComponents(timeZone: timeZone, year: year, month: month, day: day, hour: hour, minute: minute))!
     }
 
-    static let calendars: [CalendarInfo] = [
-        CalendarInfo(
-            title: "Personal", sourceName: "iCloud",
-            isWritable: true, isDefaultForNewEvents: true),
-        CalendarInfo(
-            title: "Work", sourceName: "iCloud", isWritable: true,
-            isDefaultForNewEvents: false),
-        CalendarInfo(
-            title: "Holidays", sourceName: "Subscribed",
-            isWritable: false, isDefaultForNewEvents: false),
-    ]
+    static let icloud = SourceRecord(sourceIdentifier: "src-icloud", title: "iCloud", sourceType: "calDAV")
+    static let subscribed = SourceRecord(sourceIdentifier: "src-subscribed", title: "Subscribed Calendars", sourceType: "subscribed")
+    static let sources = [icloud, subscribed]
+
+    static func calendar(
+        _ identifier: String, _ title: String, source: SourceRecord = icloud, writable: Bool = true,
+        color: ColorComponents? = ColorComponents(red: 0.2, green: 0.4, blue: 0.8)
+    ) -> CalendarRecord {
+        CalendarRecord(
+            calendarIdentifier: identifier, title: title, type: writable ? "calDAV" : "subscription", color: color,
+            allowsContentModifications: writable, isSubscribed: !writable, isImmutable: !writable,
+            allowedEntityTypes: ["event"],
+            supportedEventAvailabilities: writable ? ["busy", "free"] : [], source: source)
+    }
+
+    static let personal = calendar("cal-personal", "Personal")
+    static let work = calendar("cal-work", "Work")
+    static let holidays = calendar("cal-holidays", "Holidays", source: subscribed, writable: false)
+    static let calendars = [personal, work, holidays]
+
+    static func reference(_ calendar: CalendarRecord) -> CalendarReference {
+        CalendarReference(
+            calendarIdentifier: calendar.calendarIdentifier, title: calendar.title,
+            allowsContentModifications: calendar.allowsContentModifications)
+    }
 
     static func event(
-        id: String,
-        title: String,
-        start: Date,
-        end: Date,
-        calendarTitle: String = "Work",
-        calendarAccount: String = "iCloud",
-        calendarIsWritable: Bool = true,
-        isAllDay: Bool = false,
-        location: String? = nil,
-        notes: String? = nil,
-        url: String? = nil,
-        alarms: [Int] = [],
-        isRecurring: Bool = false,
-        occurrenceStart: Date? = nil,
-        attendees: [Attendee] = []
-    ) -> EventDetail {
-        EventDetail(
-            id: EventID(seriesIdentifier: id, occurrenceStart: occurrenceStart),
-            title: title, start: start, end: end, isAllDay: isAllDay,
-            calendarTitle: calendarTitle, calendarAccount: calendarAccount,
-            calendarIsWritable: calendarIsWritable,
-            location: location, notes: notes, url: url, alarmOffsetsMinutes: alarms,
-            isRecurring: isRecurring,
-            recurrenceSummary: isRecurring ? "every week" : nil,
-            attendees: attendees, timeZoneIdentifier: timeZone.identifier)
+        id: String, title: String, start: Date, end: Date, calendar: CalendarRecord = work,
+        isAllDay: Bool = false, location: String? = nil, notes: String? = nil, url: String? = nil,
+        alarms: [Alarm] = [], recurring: Bool = false, attendees: [Participant] = [],
+        externalIdentifier: String? = nil
+    ) -> EventRecord {
+        EventRecord(
+            id: EventID(eventIdentifier: id, occurrenceDate: recurring ? start : nil),
+            calendarItemIdentifier: "item-\(id)", calendarItemExternalIdentifier: externalIdentifier ?? "ext-\(id)",
+            title: title, startDate: start, endDate: end, isAllDay: isAllDay, timeZone: timeZone.identifier,
+            calendar: reference(calendar), location: location,
+            structuredLocation: location.map { StructuredLocation(title: $0) }, url: url, notes: notes,
+            attendees: attendees, alarms: alarms,
+            recurrenceRules: recurring ? [RecurrenceRule(frequency: "weekly")] : [])
     }
 
-    /// One event in each state `hasEnded`/`detail` distinguish: past, in progress, upcoming.
-    static let events: [EventDetail] = [
+    static func summary(of record: EventRecord) -> EventSummary {
+        EventSummary(
+            id: record.id, title: record.title, startDate: record.startDate, endDate: record.endDate,
+            isAllDay: record.isAllDay, calendar: record.calendar, location: record.location, notes: record.notes,
+            hasRecurrenceRules: record.hasRecurrenceRules, status: record.status, availability: record.availability)
+    }
+
+    static let events: [EventRecord] = [
         event(
-            id: "ev-past", title: "Quarterly review",
-            start: date(2026, 8, 3, 9, 0), end: date(2026, 8, 3, 10, 30),
+            id: "ev-past", title: "Quarterly review", start: date(2026, 8, 3, 9, 0), end: date(2026, 8, 3, 10, 30),
             location: "Room 2", notes: "Prepare Q2 figures.",
-            attendees: [Attendee(name: "Aurora Fakeperson", status: "accepted")]),
+            attendees: [Participant(name: "Aurora Fakeperson", url: "mailto:aurora@example.com", participantStatus: "accepted")]),
+        event(id: "ev-running", title: "Standup", start: date(2026, 8, 9, 11, 30), end: date(2026, 8, 9, 12, 30)),
         event(
-            id: "ev-running", title: "Standup",
-            start: date(2026, 8, 9, 11, 30), end: date(2026, 8, 9, 12, 30)),
+            id: "ev-future", title: "Dentist", start: date(2026, 8, 12, 16, 0), end: date(2026, 8, 12, 16, 30),
+            calendar: personal, location: "Clinic", alarms: [Alarm(relativeOffset: -3600)]),
         event(
-            id: "ev-future", title: "Dentist",
-            start: date(2026, 8, 12, 16, 0), end: date(2026, 8, 12, 16, 30),
-            calendarTitle: "Personal", location: "Clinic", alarms: [-60]),
+            id: "ev-series", title: "Weekly sync", start: date(2026, 8, 14, 10, 0), end: date(2026, 8, 14, 10, 30),
+            recurring: true),
         event(
-            id: "ev-series", title: "Weekly sync",
-            start: date(2026, 8, 14, 10, 0), end: date(2026, 8, 14, 10, 30),
-            isRecurring: true, occurrenceStart: date(2026, 8, 14, 10, 0)),
-        event(
-            id: "ev-holiday", title: "Public holiday",
-            start: date(2026, 8, 15, 0, 0), end: date(2026, 8, 16, 0, 0),
-            calendarTitle: "Holidays", calendarAccount: "Subscribed", calendarIsWritable: false,
-            isAllDay: true),
+            id: "ev-holiday", title: "Public holiday", start: date(2026, 8, 15), end: date(2026, 8, 15, 23, 59),
+            calendar: holidays, isAllDay: true),
     ]
 }

@@ -4,766 +4,588 @@ import Testing
 @testable import CalendarMCPCore
 
 /// Drives the tool layer end to end against `FakeEventStore`. No test in this file
-/// touches EventKit, so the suite runs with no permissions and no calendar — which is
-/// the point.
+/// touches EventKit, so the suite runs with no permissions and no calendar, which is
+/// the point. Every calendar, event, person and place in here is invented.
 @Suite("Tool dispatch")
 struct CalendarToolsTests {
 
+    private static let readTools = [
+        "calendar_status", "calendar_list_sources", "calendar_list_calendars", "calendar_refresh_sources",
+        "calendar_search_events", "calendar_get_event",
+    ]
+    private static let destructiveTools = ["calendar_delete_event", "calendar_delete_calendar"]
+
     // MARK: Catalogue
 
-    /// One pass over the catalogue for everything that must hold for every tool: a
-    /// unique name, a real title and description, annotations that match what the tool
-    /// actually does, and a name that starts with the app.
     @Test("Catalogue tools are well-formed and consistently classified")
     func catalogueIsWellFormedAndClassified() {
         let names = ToolCatalog.all().map(\.name)
         #expect(names.count == Set(names).count)
-
-        let reads = ["calendar_status", "calendar_list_calendars", "calendar_search_events", "calendar_get_event"]
+        #expect(names.count == 12)
         for tool in ToolCatalog.all() {
             #expect(tool.description?.isEmpty == false, "\(tool.name) has no description")
             #expect(tool.title?.isEmpty == false, "\(tool.name) has no title")
-
-            let isRead = reads.contains(tool.name)
-            #expect(tool.annotations.readOnlyHint == isRead, "\(tool.name)")
-            #expect(tool.annotations.destructiveHint == (tool.name == "calendar_delete_event"))
-
+            #expect(tool.annotations.readOnlyHint == Self.readTools.contains(tool.name), "\(tool.name)")
+            #expect(tool.annotations.destructiveHint == Self.destructiveTools.contains(tool.name), "\(tool.name)")
             #expect(tool.name.hasPrefix("calendar_"), "\(tool.name)")
         }
     }
 
     /// Claude Desktop's schema sanitiser drops a property whose `type` is a union such
     /// as `["array", "null"]`, replacing the whole subtree with `{}`. The model then
-    /// serialises an array argument to a string and `Arguments` rejects it. Text fields
-    /// hide the fault, because an untyped string still arrives as a string, so only an
-    /// array such as `alarms` shows it. Nothing downstream of the client can catch this,
-    /// so it is caught here.
-    @Test("No property declares its type as a union")
+    /// serialises an array or object argument to a string and `Arguments` rejects it.
+    @Test("No property declares its type as a union, at any depth")
     func schemasDeclareScalarTypes() {
         func walk(_ value: Value, path: String) {
             guard let node = value.objectValue else { return }
             if let declared = node["type"] {
-                #expect(
-                    declared.stringValue != nil,
-                    "\(path): type must be a single string, not a union")
+                #expect(declared.stringValue != nil, "\(path): type must be a single string, not a union")
             }
-            for (key, child) in node["properties"]?.objectValue ?? [:] {
-                walk(child, path: "\(path).\(key)")
-            }
+            for (key, child) in node["properties"]?.objectValue ?? [:] { walk(child, path: "\(path).\(key)") }
             if let items = node["items"] { walk(items, path: "\(path)[]") }
         }
         for tool in ToolCatalog.all() { walk(tool.inputSchema, path: tool.name) }
     }
 
-    // MARK: Identifiers
-
-    /// The composite id is the whole reason a single occurrence can be addressed.
-    @Test("An occurrence id round-trips through encode and decode")
-    func occurrenceIDRoundTrips() {
-        let start = Fixtures.date(2026, 8, 14, 10, 0)
-        let id = EventID(seriesIdentifier: "abc-123", occurrenceStart: start)
-        let decoded = EventID.decode(id.encoded)
-        #expect(decoded.seriesIdentifier == "abc-123")
-        #expect(decoded.occurrenceStart.map { abs($0.timeIntervalSince(start)) < 1 } == true)
-    }
-
-    /// CalDAV identifiers can contain the separator, so decoding splits on the last one
-    /// and only when the tail actually parses as a timestamp.
-    @Test("An identifier containing the separator is not mangled")
-    func separatorInIdentifierSurvives() {
-        let plain = EventID.decode("weird|identifier|not-a-date")
-        #expect(plain.seriesIdentifier == "weird|identifier|not-a-date")
-        #expect(plain.occurrenceStart == nil)
-
-        let start = Fixtures.date(2026, 8, 14, 10, 0)
-        let composite = EventID(seriesIdentifier: "weird|id", occurrenceStart: start)
-        #expect(EventID.decode(composite.encoded).seriesIdentifier == "weird|id")
+    /// The enumerations a schema offers are EventKit's case names, from one list, so a
+    /// schema and the parser cannot disagree.
+    @Test("Every enumeration a schema offers is EventKit's list of case names")
+    func schemaEnumerationsAreEventKitNames() {
+        let lists = [
+            EventKitNames.availability, EventKitNames.recurrenceFrequency, EventKitNames.weekday,
+            EventKitNames.alarmProximity, EventKitNames.span,
+        ]
+        func walk(_ value: Value) {
+            guard let node = value.objectValue else { return }
+            if let values = node["enum"]?.arrayValue?.compactMap(\.stringValue) {
+                #expect(lists.contains(values), "\(values)")
+            }
+            for child in (node["properties"]?.objectValue ?? [:]).values { walk(child) }
+            if let items = node["items"] { walk(items) }
+        }
+        for tool in ToolCatalog.all() { walk(tool.inputSchema) }
     }
 
     // MARK: Dates
 
-    @Test("The three accepted date forms parse, and nothing else does")
+    @Test("The three ISO 8601 forms parse, and nothing else does")
     func dateFormsParse() throws {
         let calendar = Fixtures.calendar
-        let day = try DateParsing.parse("2026-08-12", argument: "from", calendar: calendar)
-        #expect(day.isDateOnly)
-
-        let local = try DateParsing.parse("2026-08-12T09:00", argument: "from", calendar: calendar)
-        #expect(!local.isDateOnly)
-        #expect(local.date == Fixtures.date(2026, 8, 12, 9, 0))
-
-        let absolute = try DateParsing.parse(
-            "2026-08-12T09:00:00-04:00", argument: "from", calendar: calendar)
-        #expect(absolute.date == Fixtures.date(2026, 8, 12, 9, 0))
-
-        // Each exercises a distinct rejection branch: wrong shape entirely, an
-        // in-range-looking value that fails a numeric bound, and the right shape with
-        // the wrong date/time separator.
+        #expect(try DateParsing.parse("2026-08-12", argument: "startDate", calendar: calendar) == Fixtures.date(2026, 8, 12))
+        #expect(
+            try DateParsing.parse("2026-08-12T09:00", argument: "startDate", calendar: calendar)
+                == Fixtures.date(2026, 8, 12, 9, 0))
+        #expect(
+            try DateParsing.parse("2026-08-12T09:00:00-04:00", argument: "startDate", calendar: calendar)
+                == Fixtures.date(2026, 8, 12, 9, 0))
         for bad in ["12/08/2026", "2026-13-01", "2026-08-12 09:00"] {
-            #expect(throws: ToolError.self) {
-                try DateParsing.parse(bad, argument: "from", calendar: calendar)
-            }
+            #expect(throws: ToolError.self) { try DateParsing.parse(bad, argument: "startDate", calendar: calendar) }
         }
     }
 
-    @Test("Alarm offsets parse into signed minutes")
-    func alarmOffsetsParse() throws {
-        #expect(try Arguments.alarmMinutes("-15m") == -15)
-        #expect(try Arguments.alarmMinutes("-1h") == -60)
-        #expect(try Arguments.alarmMinutes("-1d") == -1440)
-        #expect(try Arguments.alarmMinutes("0") == 0)
-        #expect(throws: ToolError.self) { try Arguments.alarmMinutes("soon") }
-        // A number of days no Int can hold in minutes is refused, not multiplied.
-        #expect(throws: ToolError.alarmTooFar) { try Arguments.alarmMinutes("9223372036854775807d") }
-        let limit = Configuration.alarmMinutesRange.upperBound
-        #expect(try Arguments.alarmMinutes("\(limit)m") == limit)
-        #expect(throws: ToolError.alarmTooFar) { try Arguments.alarmMinutes("\(limit + 1)m") }
-        #expect(throws: ToolError.alarmTooFar) { try Arguments.alarmMinutes("-\(limit + 1)") }
+    @Test("Dates come back in ISO 8601 with the offset of the time zone")
+    func datesRenderInISO8601() async {
+        let result = await call(ToolCatalog.getName, ["eventIdentifier": "ev-future"])
+        #expect(result.json["startDate"] as? String == "2026-08-12T16:00:00-04:00")
+        #expect(result.json["endDate"] as? String == "2026-08-12T16:30:00-04:00")
     }
 
     // MARK: Permissions
 
     @Test("A denied permission names the switch and where to find it")
-    func deniedPermissionExplainsItself() async {
-        let store = FakeEventStore(status: .denied)
-        let result = await call("calendar_list_calendars", store: store)
+    func deniedPermission() async {
+        let result = await call(ToolCatalog.listCalendarsName, store: FakeEventStore(status: .denied))
         #expect(result.isError)
-        #expect(result.text.contains("System Settings"))
-        #expect(result.text.contains("apple-calendar-mcp"))
-    }
-
-    /// Write-only is the trap macOS 14 introduced: it looks granted but cannot read.
-    @Test("Write-only access is refused with an explanation")
-    func writeOnlyIsNotEnough() async {
-        let store = FakeEventStore(status: .writeOnly)
-        let result = await call("calendar_list_calendars", store: store)
-        #expect(result.isError)
-        #expect(result.text.contains("write-only") || result.text.contains("Write-only"))
-        #expect(result.text.contains("full access"))
-    }
-
-    @Test("calendar_status reports without needing permission")
-    func statusWorksWhileDenied() async {
-        let store = FakeEventStore(status: .denied)
-        let result = await call("calendar_status", store: store)
-        #expect(!result.isError)
-        #expect(result.text.hasPrefix("Calendar permission: DENIED.\n\n"))
         #expect(result.text.contains("Privacy & Security → Calendars"))
+    }
+
+    @Test("Write-only access is refused with an explanation")
+    func writeOnlyRefused() async {
+        let result = await call(ToolCatalog.searchName, store: FakeEventStore(status: .writeOnly))
+        #expect(result.isError)
+        #expect(result.text.contains("write-only"))
+    }
+
+    @Test("calendar_status reports EKAuthorizationStatus without asking for access")
+    func statusReportsWithoutAsking() async {
+        let store = FakeEventStore(status: .notDetermined)
+        let result = await call(ToolCatalog.statusName, store: store)
+        #expect(!result.isError)
+        #expect(result.json["authorizationStatus"] as? String == "notDetermined")
         #expect(store.accessRequests == 0)
+        #expect(result.text.contains("consent dialog"))
     }
 
     @Test("calendar_status with access granted reports it, the binary and the sizes, and no remedy")
-    func statusWhenGranted() async {
-        let result = await call("calendar_status")
-        #expect(!result.isError)
-        #expect(result.text.hasPrefix("Calendar permission: GRANTED (full access).\n\n"))
-        #expect(result.text.contains("  binary "))
-        #expect(result.text.contains("  time zone      America/New_York"))
+    func statusGranted() async {
+        let result = await call(ToolCatalog.statusName)
+        #expect(result.json["authorizationStatus"] as? String == "fullAccess")
+        #expect(result.json["binary"] is String)
+        let limits = result.json["limits"] as? [String: Any]
+        #expect(limits?["eventsPerPage"] as? Int == Configuration.defaultSearchLimit)
         #expect(!result.text.contains("System Settings"))
     }
 
     @Test("The first call that needs data asks for access, and goes on once it is granted")
-    func accessIsRequestedOnce() async {
+    func firstCallAsks() async {
         let store = FakeEventStore(status: .notDetermined)
-        let result = await call("calendar_list_calendars", store: store)
+        let result = await call(ToolCatalog.listCalendarsName, store: store)
         #expect(!result.isError)
         #expect(store.accessRequests == 1)
-        #expect(result.text.hasPrefix("3 calendars, ordered by name, then account"))
     }
 
     @Test("A consent request that fails is reported with its reason, not as a missing grant")
-    func failedAccessRequestIsReported() async {
+    func failedConsentRequest() async {
+        struct Refusal: LocalizedError { var errorDescription: String? { "invented refusal" } }
         let store = FakeEventStore(status: .notDetermined)
-        store.requestAccessError = NSError(
-            domain: "EKErrorDomain", code: 29,
-            userInfo: [NSLocalizedDescriptionKey: "Invented consent failure"])
-        let result = await call("calendar_list_calendars", store: store)
+        store.requestAccessError = Refusal()
+        let result = await call(ToolCatalog.listCalendarsName, store: store)
         #expect(result.isError)
-        #expect(result.text == "Calendar returned an error: Invented consent failure")
+        #expect(result.text.contains("invented refusal"))
+    }
+
+    // MARK: Sources and calendars
+
+    @Test("Sources come with EKSource's properties, ordered by title")
+    func sourcesAreListed() async {
+        let result = await call(ToolCatalog.listSourcesName)
+        let sources = result.json["sources"] as? [[String: Any]] ?? []
+        #expect(sources.map { $0["title"] as? String } == ["iCloud", "Subscribed Calendars"])
+        #expect(sources.first?["sourceIdentifier"] as? String == "src-icloud")
+        #expect(sources.first?["sourceType"] as? String == "calDAV")
+        #expect(sources.first?["isDelegate"] as? Bool == false)
+    }
+
+    @Test("Calendars come with EKCalendar's properties and the default for new events")
+    func calendarsAreListed() async {
+        let result = await call(ToolCatalog.listCalendarsName)
+        #expect(result.json["defaultCalendarForNewEvents"] as? String == "cal-personal")
+        let calendars = result.json["calendars"] as? [[String: Any]] ?? []
+        #expect(calendars.map { $0["title"] as? String } == ["Holidays", "Personal", "Work"])
+        let holidays = calendars.first ?? [:]
+        #expect(holidays["allowsContentModifications"] as? Bool == false)
+        #expect(holidays["isSubscribed"] as? Bool == true)
+        #expect(holidays["type"] as? String == "subscription")
+        #expect((holidays["source"] as? [String: Any])?["sourceIdentifier"] as? String == "src-subscribed")
+        let color = calendars[1]["color"] as? [String: Any]
+        #expect(color?["blue"] as? Double == 0.8)
+        #expect(calendars[1]["supportedEventAvailabilities"] as? [String] == ["busy", "free"])
+    }
+
+    @Test("A calendar is created in a source, with its color")
+    func calendarIsCreated() async {
+        let store = FakeEventStore()
+        let result = await call(
+            ToolCatalog.createCalendarName,
+            ["title": "Invented trips", "sourceIdentifier": "src-icloud", "color": ["red": 1, "green": 0.5, "blue": 0]],
+            store: store)
+        #expect(!result.isError, "\(result.text)")
+        #expect(result.json["title"] as? String == "Invented trips")
+        #expect(store.calendarList.calendars.last?.color == ColorComponents(red: 1, green: 0.5, blue: 0))
+    }
+
+    @Test("A calendar cannot be created in a source that does not exist, nor with a color outside 0–1")
+    func calendarCreationRefusals() async {
+        let missing = await call(ToolCatalog.createCalendarName, ["title": "X", "sourceIdentifier": "src-none"])
+        #expect(missing.isError)
+        #expect(missing.text.contains("calendar_list_sources"))
+        let color = await call(
+            ToolCatalog.createCalendarName,
+            ["title": "X", "sourceIdentifier": "src-icloud", "color": ["red": 2, "green": 0, "blue": 0]])
+        #expect(color.isError)
+        #expect(color.text.contains("color.red"))
+    }
+
+    @Test("A calendar is renamed, and an update with nothing to change is refused")
+    func calendarIsUpdated() async {
+        let store = FakeEventStore()
+        let result = await call(
+            ToolCatalog.updateCalendarName, ["calendarIdentifier": "cal-work", "title": "Invented office"], store: store)
+        #expect(result.json["title"] as? String == "Invented office")
+        let nothing = await call(ToolCatalog.updateCalendarName, ["calendarIdentifier": "cal-work"], store: store)
+        #expect(nothing.isError)
+    }
+
+    @Test("Deleting a calendar needs confirm=true, and then removes it with its events")
+    func calendarIsDeleted() async {
+        let store = FakeEventStore()
+        let refused = await call(ToolCatalog.deleteCalendarName, ["calendarIdentifier": "cal-work"], store: store)
+        #expect(refused.isError)
+        #expect(store.removedCalendars.isEmpty)
+
+        let result = await call(
+            ToolCatalog.deleteCalendarName, ["calendarIdentifier": "cal-work", "confirm": true], store: store)
+        #expect(!result.isError)
+        #expect((result.json["removed"] as? [String: Any])?["title"] as? String == "Work")
+        #expect(store.removedCalendars == ["cal-work"])
+        #expect(!store.records.contains { $0.calendar.calendarIdentifier == "cal-work" })
+    }
+
+    @Test("Refreshing sources asks EventKit once")
+    func sourcesAreRefreshed() async {
+        let store = FakeEventStore()
+        let result = await call(ToolCatalog.refreshSourcesName, store: store)
+        #expect(result.json["refreshSourcesIfNecessary"] as? String == "requested")
+        #expect(store.refreshes == 1)
     }
 
     // MARK: Search
 
-    @Test("Search echoes the range and time zone it used")
-    func searchEchoesRange() async {
-        let result = await call(
-            "calendar_search_events", ["from_date": .string("2026-08-01"), "to_date": .string("2026-08-31")])
-        #expect(!result.isError)
-        #expect(result.text.contains("2026-08-01 → 2026-08-31"))
-        #expect(result.text.contains("America/New_York"))
+    @Test("Search echoes the range and time zone it used, and rows carry EventKit's properties")
+    func searchRows() async {
+        let result = await call(ToolCatalog.searchName, ["startDate": "2026-08-01", "endDate": "2026-09-01"])
+        #expect(result.json["startDate"] as? String == "2026-08-01T00:00:00-04:00")
+        #expect(result.json["endDate"] as? String == "2026-09-02T00:00:00-04:00")
+        #expect(result.json["timeZone"] as? String == "America/New_York")
+        let events = result.json["events"] as? [[String: Any]] ?? []
+        #expect(events.map { $0["eventIdentifier"] as? String } == [
+            "ev-past", "ev-running", "ev-future", "ev-series", "ev-holiday",
+        ])
+        let dentist = events[2]
+        #expect(dentist["title"] as? String == "Dentist")
+        #expect(dentist["isAllDay"] as? Bool == false)
+        #expect((dentist["calendar"] as? [String: Any])?["calendarIdentifier"] as? String == "cal-personal")
+        #expect(dentist["availability"] as? String == "busy")
+        #expect(dentist["notes"] == nil)
+        #expect(dentist["occurrenceDate"] is NSNull)
     }
 
-    @Test("A recurring hit is marked and carries an occurrence id")
-    func recurringHitIsMarked() async {
-        let result = await call(
-            "calendar_search_events", ["from_date": .string("2026-08-13"), "to_date": .string("2026-08-15")])
-        #expect(result.text.contains("Weekly sync  [Work]  series  id=ev-series|"))
+    @Test("An occurrence of a repeating event carries its occurrenceDate")
+    func occurrenceRows() async {
+        let result = await call(ToolCatalog.searchName, ["startDate": "2026-08-14", "endDate": "2026-08-15"])
+        let row = (result.json["events"] as? [[String: Any]])?.first
+        #expect(row?["hasRecurrenceRules"] as? Bool == true)
+        #expect(row?["occurrenceDate"] as? String == "2026-08-14T10:00:00-04:00")
     }
 
-    @Test("A page that does not hold every match says so before the data, with the next call")
-    func truncationIsAnnounced() async {
-        let result = await call(
-            "calendar_search_events",
-            ["from_date": .string("2026-08-01"), "to_date": .string("2026-08-31"), "limit": .int(2)])
-        #expect(result.text.hasPrefix("Showing 1–2 of 5 events. Pass offset=2 for the next page.\n\n"))
-    }
-
-    @Test("A range that runs backwards is refused, with the form expected")
-    func backwardsRangeIsRefused() async {
-        let result = await call(
-            "calendar_search_events", ["from_date": .string("2026-08-31"), "to_date": .string("2026-08-01")])
+    @Test("A range that runs backwards is refused")
+    func backwardsRange() async {
+        let result = await call(ToolCatalog.searchName, ["startDate": "2026-08-31", "endDate": "2026-08-01"])
         #expect(result.isError)
-        #expect(result.text.contains("'to_date' is before 'from_date'"))
-        #expect(result.text.contains("from_date=2026-08-01 and to_date=2026-08-31"))
+        #expect(result.text.contains("'endDate' is not after 'startDate'"))
     }
 
-    // MARK: Editing past events
-
-    @Test("An event that has ended can be updated")
-    func pastEventCanBeUpdated() async {
-        let store = FakeEventStore()
-        let result = await call(
-            "calendar_update_event", ["id": .string("ev-past"), "title": .string("Rewritten")],
-            store: store)
-        #expect(!result.isError)
-        #expect(store.updated.count == 1)
+    @Test("query matches the title, the location and the notes, whatever the case")
+    func queryMatches() async {
+        let range: [String: Value] = ["startDate": "2026-08-01", "endDate": "2026-09-01"]
+        for (query, expected) in [("dentist", "ev-future"), ("CLINIC", "ev-future"), ("q2 figures", "ev-past")] {
+            let result = await call(ToolCatalog.searchName, range.merging(["query": .string(query)]) { _, new in new })
+            let events = result.json["events"] as? [[String: Any]] ?? []
+            #expect(events.map { $0["eventIdentifier"] as? String } == [expected], "\(query)")
+        }
     }
 
-    @Test("An event that has ended can be deleted")
-    func pastEventCanBeDeleted() async {
+    @Test("calendarIdentifiers reach EventKit's predicate, and an unknown one is refused")
+    func calendarIdentifiersFilter() async {
         let store = FakeEventStore()
         let result = await call(
-            "calendar_delete_event", ["id": .string("ev-past"), "confirm": .bool(true)], store: store)
-        #expect(!result.isError)
-        #expect(store.deleted.count == 1)
+            ToolCatalog.searchName,
+            ["startDate": "2026-08-01", "endDate": "2026-09-01", "calendarIdentifiers": ["cal-personal"]], store: store)
+        let events = result.json["events"] as? [[String: Any]] ?? []
+        #expect(events.map { $0["eventIdentifier"] as? String } == ["ev-future"])
+        #expect(store.searches.first?.calendars == ["cal-personal"])
+
+        let unknown = await call(ToolCatalog.searchName, ["calendarIdentifiers": ["cal-personal", "cal-none"]])
+        #expect(unknown.isError)
+        #expect(unknown.text.contains("cal-none"))
     }
 
-    @Test("An event in progress can be edited")
-    func runningEventIsEditable() async {
-        let store = FakeEventStore()
-        let result = await call(
-            "calendar_update_event", ["id": .string("ev-running"), "end": .string("2026-08-09T13:00")],
-            store: store)
-        #expect(!result.isError)
-        #expect(store.updated.count == 1)
+    // MARK: Get
+
+    @Test("An event's record holds every property EventKit gives")
+    func recordHoldsEveryProperty() async {
+        let result = await call(ToolCatalog.getName, ["eventIdentifier": "ev-past"])
+        let keys = Set(result.json.keys)
+        let expected: Set<String> = [
+            "eventIdentifier", "occurrenceDate", "calendarItemIdentifier", "calendarItemExternalIdentifier",
+            "isDetached", "title", "startDate", "endDate", "isAllDay", "timeZone", "calendar", "location",
+            "structuredLocation", "url", "notes", "availability", "status", "creationDate", "lastModifiedDate",
+            "organizer", "attendees", "alarms", "recurrenceRules", "hasRecurrenceRules", "birthdayContactIdentifier",
+        ]
+        #expect(keys == expected)
+        let attendee = (result.json["attendees"] as? [[String: Any]])?.first
+        #expect(attendee?["url"] as? String == "mailto:aurora@example.com")
+        #expect(attendee?["participantStatus"] as? String == "accepted")
+        #expect(result.json["notes"] as? String == "Prepare Q2 figures.")
     }
 
-    @Test("A read-only calendar refuses writes")
-    func readOnlyCalendarRefusesWrites() async {
-        let store = FakeEventStore()
-        let result = await call(
-            "calendar_update_event", ["id": .string("ev-holiday"), "title": .string("Nope")], store: store)
+    @Test("An occurrence is read by eventIdentifier and occurrenceDate")
+    func occurrenceIsRead() async {
+        let found = await call(
+            ToolCatalog.getName, ["eventIdentifier": "ev-series", "occurrenceDate": "2026-08-14T10:00:00-04:00"])
+        #expect(found.json["title"] as? String == "Weekly sync")
+        let rule = (found.json["recurrenceRules"] as? [[String: Any]])?.first
+        #expect(rule?["frequency"] as? String == "weekly")
+        #expect(rule?["interval"] as? Int == 1)
+
+        let wrong = await call(
+            ToolCatalog.getName, ["eventIdentifier": "ev-series", "occurrenceDate": "2026-08-21T10:00:00-04:00"])
+        #expect(wrong.isError)
+    }
+
+    @Test("An event is read by calendarItemExternalIdentifier; one shared by two is refused with both")
+    func externalIdentifier() async {
+        let found = await call(ToolCatalog.getName, ["calendarItemExternalIdentifier": "ext-ev-future"])
+        #expect(found.json["eventIdentifier"] as? String == "ev-future")
+
+        let twins = FakeEventStore(events: [
+            Fixtures.event(id: "a", title: "One", start: Fixtures.date(2026, 8, 1), end: Fixtures.date(2026, 8, 2), externalIdentifier: "shared"),
+            Fixtures.event(id: "b", title: "Two", start: Fixtures.date(2026, 8, 1), end: Fixtures.date(2026, 8, 2), externalIdentifier: "shared"),
+        ])
+        let shared = await call(ToolCatalog.getName, ["calendarItemExternalIdentifier": "shared"], store: twins)
+        #expect(shared.isError)
+        #expect(shared.text.contains("2 events share it"))
+
+        let both = await call(ToolCatalog.getName, ["eventIdentifier": "ev-future", "calendarItemExternalIdentifier": "x"])
+        #expect(both.isError)
+    }
+
+    @Test("An unknown tool name is refused")
+    func unknownTool() async {
+        let result = await call("calendar_frobnicate")
         #expect(result.isError)
-        #expect(result.text.contains("read-only"))
-        #expect(store.updated.isEmpty)
-    }
-
-    // MARK: Moving between calendars
-
-    @Test("An event can be moved to another calendar")
-    func eventCanBeMovedToAnotherCalendar() async {
-        let store = FakeEventStore()
-        let result = await call(
-            "calendar_update_event", ["id": .string("ev-past"), "calendar": .string("Personal")],
-            store: store)
-        #expect(!result.isError)
-        #expect(result.text.contains("Fields changed: calendar"))
-        #expect(result.text.contains("Personal"))
-        #expect(store.updated.count == 1)
-    }
-
-    @Test("Moving to an unknown calendar is refused")
-    func movingToUnknownCalendarIsRefused() async {
-        let store = FakeEventStore()
-        let result = await call(
-            "calendar_update_event", ["id": .string("ev-past"), "calendar": .string("Nope")], store: store)
-        #expect(result.isError)
-        #expect(result.text.contains("No calendar named"))
-        #expect(store.updated.isEmpty)
-    }
-
-    @Test("Moving to a read-only calendar is refused")
-    func movingToReadOnlyCalendarIsRefused() async {
-        let store = FakeEventStore()
-        let result = await call(
-            "calendar_update_event", ["id": .string("ev-past"), "calendar": .string("Holidays")],
-            store: store)
-        #expect(result.isError)
-        #expect(result.text == ToolError.calendarReadOnly(title: "Holidays").message)
-        #expect(store.updated.isEmpty)
-    }
-
-    @Test("A recurring event's calendar cannot be changed")
-    func recurringEventCalendarCannotBeChanged() async {
-        let store = FakeEventStore()
-        let id = store.events.first { $0.isRecurring }!.id.encoded
-        let result = await call(
-            "calendar_update_event", ["id": .string(id), "calendar": .string("Personal")], store: store)
-        #expect(result.isError)
-        #expect(result.text.contains("recurring series"))
-        #expect(store.updated.isEmpty)
     }
 
     // MARK: Create
 
-    @Test("An unknown calendar is refused, listing the writable ones")
-    func unknownCalendarIsRefused() async {
-        let result = await call(
-            "calendar_create_event",
-            [
-                "calendar": .string("Nonexistent"), "title": .string("X"),
-                "start": .string("2026-09-01T09:00"), "end": .string("2026-09-01T10:00"),
-            ])
-        #expect(result.isError)
-        #expect(result.text.contains("Personal"))
-        #expect(result.text.contains("Work"))
-        #expect(!result.text.contains("Holidays"), "a read-only calendar is not an option")
+    private static let meeting: [String: Value] = [
+        "title": "Invented planning", "startDate": "2026-08-20T09:00", "endDate": "2026-08-20T10:00",
+    ]
+
+    private static func with(_ extra: [String: Value]) -> [String: Value] {
+        meeting.merging(extra) { _, new in new }
     }
 
-    @Test("Creating into a read-only calendar is refused")
-    func createIntoReadOnlyIsRefused() async {
-        let result = await call(
-            "calendar_create_event",
-            [
-                "calendar": .string("Holidays"), "title": .string("X"),
-                "start": .string("2026-09-01"), "end": .string("2026-09-02"),
-            ])
-        #expect(result.isError)
-        #expect(result.text == ToolError.calendarReadOnly(title: "Holidays").message)
-    }
-
-    /// All-day is inferred from the shape of the input, not from a flag.
-    @Test("Two plain days make an all-day event; a time makes a timed one")
-    func allDayIsInferred() async {
+    @Test("Creating without a calendar uses defaultCalendarForNewEvents, and answers with a receipt")
+    func createInDefaultCalendar() async {
         let store = FakeEventStore()
-        _ = await call(
-            "calendar_create_event",
-            [
-                "calendar": .string("Personal"), "title": .string("Trip"),
-                "start": .string("2026-09-01"), "end": .string("2026-09-03"),
-            ], store: store)
-        #expect(store.events.last?.isAllDay == true)
-
-        _ = await call(
-            "calendar_create_event",
-            [
-                "calendar": .string("Personal"), "title": .string("Call"),
-                "start": .string("2026-09-01T09:00"), "end": .string("2026-09-01T10:00"),
-            ], store: store)
-        #expect(store.events.last?.isAllDay == false)
+        let result = await call(ToolCatalog.createName, Self.meeting, store: store)
+        #expect(!result.isError, "\(result.text)")
+        #expect((result.json["calendar"] as? [String: Any])?["calendarIdentifier"] as? String == "cal-personal")
+        #expect(result.json["startDate"] as? String == "2026-08-20T09:00:00-04:00")
+        #expect(result.json["notes"] == nil)
     }
 
-    /// Allowed on purpose, but it must never be silent.
-    @Test("Creating an event in the past is allowed and flagged")
-    func pastCreateIsFlagged() async {
-        let result = await call(
-            "calendar_create_event",
-            [
-                "calendar": .string("Personal"), "title": .string("Logged after the fact"),
-                "start": .string("2026-07-01T09:00"), "end": .string("2026-07-01T10:00"),
-            ])
-        #expect(!result.isError)
-        #expect(result.text.contains("in the past"))
-    }
-
-    @Test("An end before the start is refused")
-    func endBeforeStartIsRefused() async {
+    @Test("Creating into a read-only or unknown calendar is refused before EventKit is asked")
+    func createRefusesCalendars() async {
         let store = FakeEventStore()
-        let before = store.events.count
-        let result = await call(
-            "calendar_create_event",
-            [
-                "calendar": .string("Personal"), "title": .string("Backwards"),
-                "start": .string("2026-09-01T10:00"), "end": .string("2026-09-01T09:00"),
-            ], store: store)
-        #expect(result.isError)
-        #expect(result.text == ToolError.endBeforeStart.message)
-        #expect(store.events.count == before)
+        let readOnly = await call(ToolCatalog.createName, Self.with(["calendarIdentifier": "cal-holidays"]), store: store)
+        #expect(readOnly.isError)
+        #expect(readOnly.text.contains("allowsContentModifications false"))
+        let unknown = await call(ToolCatalog.createName, Self.with(["calendarIdentifier": "cal-none"]), store: store)
+        #expect(unknown.isError)
+        #expect(store.created.isEmpty)
     }
 
-    /// Moving only the start, past an end that stays put, must still be caught.
-    @Test("An update that would invert the event is refused")
-    func updateCannotInvertEvent() async {
+    @Test("Every writable EKEvent property reaches the store")
+    func createSetsEveryProperty() async throws {
         let store = FakeEventStore()
         let result = await call(
-            "calendar_update_event", ["id": .string("ev-future"), "start": .string("2026-08-12T20:00")],
+            ToolCatalog.createName,
+            Self.with([
+                "isAllDay": false, "timeZone": "Europe/Madrid", "notes": "Invented agenda", "url": "https://example.com/plan",
+                "availability": "free",
+                "structuredLocation": ["title": "Example Hall", "geoLocation": ["latitude": 43.3, "longitude": -1.98], "radius": 50],
+                "alarms": [["relativeOffset": -900], ["absoluteDate": "2026-08-19T18:00", "soundName": "Glass"]],
+                "recurrenceRules": [[
+                    "frequency": "weekly", "interval": 2,
+                    "daysOfTheWeek": [["dayOfTheWeek": "monday"], ["dayOfTheWeek": "thursday"]],
+                    "recurrenceEnd": ["occurrenceCount": 6],
+                ]],
+            ]), store: store)
+        #expect(!result.isError, "\(result.text)")
+        let changes = try #require(store.created.first)
+        #expect(changes.timeZone == .set("Europe/Madrid"))
+        #expect(changes.availability == .set("free"))
+        #expect(changes.structuredLocation == .set(StructuredLocation(title: "Example Hall", latitude: 43.3, longitude: -1.98, radius: 50)))
+        #expect(changes.alarms == .set([
+            Alarm(relativeOffset: -900),
+            Alarm(absoluteDate: Fixtures.date(2026, 8, 19, 18, 0), type: "audio", soundName: "Glass"),
+        ]))
+        #expect(changes.recurrenceRules == .set([
+            RecurrenceRule(
+                frequency: "weekly", interval: 2,
+                daysOfTheWeek: [RecurrenceDayOfWeek(dayOfTheWeek: "monday"), RecurrenceDayOfWeek(dayOfTheWeek: "thursday")],
+                recurrenceEnd: .occurrenceCount(6)),
+        ]))
+        #expect(result.json["hasRecurrenceRules"] as? Bool == true)
+        #expect(result.json["timeZone"] as? String == "Europe/Madrid")
+    }
+
+    @Test("A timeZone of \"\" makes the event floating")
+    func floatingEvent() async throws {
+        let store = FakeEventStore()
+        let result = await call(ToolCatalog.createName, Self.with(["timeZone": ""]), store: store)
+        #expect(result.json["timeZone"] is NSNull)
+        #expect(store.created.first?.timeZone == .cleared)
+    }
+
+    @Test("A missing title, startDate or endDate is refused")
+    func createNeedsTheEssentials() async {
+        for missing in ["title", "startDate", "endDate"] {
+            var arguments = Self.meeting
+            arguments[missing] = nil
+            let result = await call(ToolCatalog.createName, arguments)
+            #expect(result.isError, "\(missing)")
+            #expect(result.text.contains("'\(missing)'"), "\(missing)")
+        }
+    }
+
+    @Test("Values EventKit would answer with an exception are refused before they reach it")
+    func recurrenceValuesThatWouldRaise() async {
+        let cases: [(Value, String)] = [
+            (["frequency": "weekly", "interval": 0], "interval"),
+            (["frequency": "weekly", "recurrenceEnd": ["occurrenceCount": 0]], "occurrenceCount"),
+            (["frequency": "weekly", "daysOfTheWeek": [["dayOfTheWeek": "monday", "weekNumber": 1]]], "weekNumber"),
+            (["frequency": "monthly", "daysOfTheWeek": [["dayOfTheWeek": "monday", "weekNumber": 6]]], "weekNumber"),
+            (["frequency": "daily", "daysOfTheWeek": [["dayOfTheWeek": "monday"]]], "daysOfTheWeek"),
+            (["frequency": "weekly", "daysOfTheMonth": [1]], "daysOfTheMonth"),
+            (["frequency": "monthly", "daysOfTheMonth": [0]], "daysOfTheMonth"),
+            (["frequency": "yearly", "monthsOfTheYear": [13]], "monthsOfTheYear"),
+            (["frequency": "monthly", "setPositions": [-1]], "setPositions"),
+            (["frequency": "hourly"], "frequency"),
+            (["frequency": "weekly", "recurrenceEnd": ["endDate": "2026-12-31", "occurrenceCount": 3]], "recurrenceEnd"),
+        ]
+        for (rule, field) in cases {
+            let store = FakeEventStore()
+            let result = await call(ToolCatalog.createName, Self.with(["recurrenceRules": [rule]]), store: store)
+            #expect(result.isError, "\(rule)")
+            #expect(result.text.contains(field), "\(rule): \(result.text)")
+            #expect(store.created.isEmpty)
+        }
+        let lastFriday = await call(
+            ToolCatalog.createName,
+            Self.with(["recurrenceRules": [[
+                "frequency": "monthly", "daysOfTheWeek": [["dayOfTheWeek": "friday", "weekNumber": -1]],
+            ]]]))
+        #expect(!lastFriday.isError, "\(lastFriday.text)")
+    }
+
+    @Test("An alarm follows Apple's rules: one trigger, at or before the start, sound or email")
+    func alarmRules() async {
+        let cases: [(Value, String)] = [
+            (["relativeOffset": 60], "after the start"),
+            (["relativeOffset": -60, "absoluteDate": "2026-08-20T08:00"], "exactly one"),
+            ([:], "exactly one"),
+            (["relativeOffset": 0, "soundName": "Glass", "emailAddress": "someone@example.com"], "not both"),
+            (["relativeOffset": 0, "proximity": "enter"], "structuredLocation"),
+            (["relativeOffset": 0, "snooze": true], "snooze"),
+        ]
+        for (alarm, reason) in cases {
+            let result = await call(ToolCatalog.createName, Self.with(["alarms": [alarm]]))
+            #expect(result.isError, "\(alarm)")
+            #expect(result.text.contains(reason), "\(alarm): \(result.text)")
+        }
+    }
+
+    @Test("A URL or a time zone that cannot be read is refused, never dropped")
+    func unreadableValues() async {
+        let url = await call(ToolCatalog.createName, Self.with(["url": "ht tp://bad url"]))
+        #expect(url.isError)
+        let zone = await call(ToolCatalog.createName, Self.with(["timeZone": "Mars/Olympus"]))
+        #expect(zone.isError)
+        #expect(zone.text.contains("time zone"))
+        let availability = await call(ToolCatalog.createName, Self.with(["availability": "notSupported"]))
+        #expect(availability.isError)
+    }
+
+    // MARK: Update
+
+    @Test("An update names the properties it changed, and empties text with \"\"")
+    func updateChangesAndEmpties() async {
+        let store = FakeEventStore()
+        let result = await call(
+            ToolCatalog.updateName,
+            ["eventIdentifier": "ev-past", "location": "", "notes": "", "alarms": [], "isAllDay": true], store: store)
+        #expect(!result.isError, "\(result.text)")
+        #expect(result.json["changedFields"] as? [String] == ["isAllDay", "location", "notes", "alarms"])
+        let record = store.records.first { $0.id.eventIdentifier == "ev-past" }
+        #expect(record?.location == nil)
+        #expect(record?.notes == nil)
+        #expect(record?.isAllDay == true)
+    }
+
+    @Test("An update with no property to change, or one that empties the title, is refused")
+    func updateRefusals() async {
+        let nothing = await call(ToolCatalog.updateName, ["eventIdentifier": "ev-past"])
+        #expect(nothing.isError)
+        let title = await call(ToolCatalog.updateName, ["eventIdentifier": "ev-past", "title": ""])
+        #expect(title.isError)
+        let start = await call(ToolCatalog.updateName, ["eventIdentifier": "ev-past", "startDate": .null])
+        #expect(start.isError)
+    }
+
+    @Test("span defaults to thisEvent, futureEvents is passed through, and anything else is refused")
+    func spans() async {
+        let store = FakeEventStore()
+        let occurrence: [String: Value] = [
+            "eventIdentifier": "ev-series", "occurrenceDate": "2026-08-14T10:00:00-04:00", "title": "Renamed sync",
+        ]
+        _ = await call(ToolCatalog.updateName, occurrence, store: store)
+        _ = await call(ToolCatalog.updateName, occurrence.merging(["span": "futureEvents"]) { _, new in new }, store: store)
+        #expect(store.updated.map(\.span) == [.thisEvent, .futureEvents])
+        let bad = await call(ToolCatalog.updateName, occurrence.merging(["span": "future"]) { _, new in new }, store: store)
+        #expect(bad.isError)
+        #expect(bad.text.contains("thisEvent, futureEvents"))
+    }
+
+    @Test("An event moves to another calendar; a read-only one, as source or target, is refused")
+    func moves() async {
+        let store = FakeEventStore()
+        let moved = await call(
+            ToolCatalog.updateName, ["eventIdentifier": "ev-past", "calendarIdentifier": "cal-personal"], store: store)
+        #expect((moved.json["calendar"] as? [String: Any])?["title"] as? String == "Personal")
+        let intoReadOnly = await call(
+            ToolCatalog.updateName, ["eventIdentifier": "ev-past", "calendarIdentifier": "cal-holidays"], store: store)
+        #expect(intoReadOnly.isError)
+        let fromReadOnly = await call(ToolCatalog.updateName, ["eventIdentifier": "ev-holiday", "title": "X"], store: store)
+        #expect(fromReadOnly.isError)
+    }
+
+    @Test("Recurrence is replaced by an update, and [] makes the event a single one")
+    func recurrenceIsReplaced() async {
+        let store = FakeEventStore()
+        let occurrence: [String: Value] = ["eventIdentifier": "ev-series", "occurrenceDate": "2026-08-14T10:00:00-04:00"]
+        let result = await call(
+            ToolCatalog.updateName, occurrence.merging(["recurrenceRules": [], "span": "futureEvents"]) { _, new in new },
             store: store)
-        #expect(result.isError)
-        #expect(result.text == ToolError.endBeforeStart.message)
-        #expect(store.updated.isEmpty)
-    }
-
-    // MARK: Span
-
-    @Test("Span defaults to this occurrence, never the whole series")
-    func spanDefaultsToThis() async {
-        let store = FakeEventStore()
-        let id = store.events.first { $0.isRecurring }!.id.encoded
-        _ = await call(
-            "calendar_update_event", ["id": .string(id), "title": .string("Renamed")], store: store)
-        #expect(store.updated.first?.span == .this)
-    }
-
-    @Test("Span future is passed through")
-    func spanFutureIsHonoured() async {
-        let store = FakeEventStore()
-        let id = store.events.first { $0.isRecurring }!.id.encoded
-        _ = await call(
-            "calendar_delete_event",
-            ["id": .string(id), "confirm": .bool(true), "span": .string("future")], store: store)
-        #expect(store.deleted.first?.span == .future)
-    }
-
-    @Test("An unrecognised span is refused rather than guessed")
-    func badSpanIsRefused() async {
-        let store = FakeEventStore()
-        let result = await call(
-            "calendar_update_event",
-            ["id": .string("ev-future"), "title": .string("X"), "span": .string("all")], store: store)
-        #expect(result.isError)
-        #expect(result.text == "Argument 'span' is not valid: expected \"this\" or \"future\", got \"all\"")
-        #expect(store.updated.isEmpty)
-    }
-
-    @Test("An update with no field to change is refused")
-    func emptyUpdateIsRefused() async {
-        let store = FakeEventStore()
-        let result = await call("calendar_update_event", ["id": .string("ev-future")], store: store)
-        #expect(result.isError)
-        #expect(result.text == ToolError.nothingToUpdate.message)
-        #expect(store.updated.isEmpty)
+        #expect(!result.isError, "\(result.text)")
+        #expect(store.updated.first?.changes.recurrenceRules == .cleared)
     }
 
     @Test("An id that names no event is refused by every tool that takes one, and nothing is written")
-    func unknownIDIsRefused() async {
+    func unknownEvent() async {
         let store = FakeEventStore()
-        let calls: [(String, [String: Value])] = [
-            ("calendar_get_event", ["id": "ev-missing"]),
-            ("calendar_update_event", ["id": "ev-missing", "title": "X"]),
-            ("calendar_delete_event", ["id": "ev-missing", "confirm": true]),
-        ]
-        for (tool, arguments) in calls {
-            let result = await call(tool, arguments, store: store)
+        for (tool, extra) in [
+            (ToolCatalog.getName, [:]), (ToolCatalog.updateName, ["title": "X"]),
+            (ToolCatalog.deleteName, ["confirm": true]),
+        ] as [(String, [String: Value])] {
+            let result = await call(tool, ["eventIdentifier": "ev-none"].merging(extra) { _, new in new }, store: store)
             #expect(result.isError, "\(tool)")
-            #expect(result.text.hasPrefix("No event exists with id 'ev-missing'."), "\(tool)")
+            #expect(result.text.contains("calendar_search_events"), "\(tool)")
         }
-        #expect(store.updated.isEmpty && store.deleted.isEmpty)
+        #expect(store.updated.isEmpty)
+        #expect(store.deleted.isEmpty)
     }
 
     // MARK: Delete
 
     @Test("Delete without confirm=true changes nothing")
-    func deleteRequiresConfirmation() async {
+    func deleteNeedsConfirm() async {
         let store = FakeEventStore()
-        let before = store.events.count
-        let result = await call("calendar_delete_event", ["id": .string("ev-future")], store: store)
+        let result = await call(ToolCatalog.deleteName, ["eventIdentifier": "ev-past"], store: store)
         #expect(result.isError)
-        #expect(result.text.contains("confirm=true"))
-        #expect(store.events.count == before)
+        #expect(store.deleted.isEmpty)
     }
 
-    @Test("Delete describes what it removed and how to recreate it")
-    func deleteIsAuditable() async {
+    @Test("Delete returns the removed event as calendar_get_event reads it")
+    func deleteReturnsTheRecord() async {
         let store = FakeEventStore()
-        let result = await call(
-            "calendar_delete_event", ["id": .string("ev-future"), "confirm": .bool(true)], store: store)
-        #expect(!result.isError)
-        #expect(result.text.contains("Deleted 'Dentist' from Personal. Its id no longer exists: ev-future"))
-        #expect(result.text.contains("calendar_create_event with these arguments"))
-        // The arguments as calendar_create_event takes them, each once.
-        #expect(
-            result.text.hasSuffix(
-                """
-                  calendar Personal
-                  account  iCloud
-                  title    Dentist
-                  start    2026-08-12T16:00
-                  end      2026-08-12T16:30
-                  location Clinic
-                  alarms   "-60m"
-                """))
-    }
-
-    /// The recreate line cannot restore a recurrence rule, so it must say so.
-    @Test("Deleting a series occurrence warns the recreate call is a one-off")
-    func seriesDeleteWarnsAboutRecurrence() async {
-        let store = FakeEventStore()
-        let id = store.events.first { $0.isRecurring }!.id.encoded
-        let result = await call(
-            "calendar_delete_event", ["id": .string(id), "confirm": .bool(true)], store: store)
-        #expect(result.text.contains("not the recurrence rule"))
-    }
-
-    // MARK: Detail
-
-    @Test("Detail states whether the event is past, in progress or upcoming")
-    func detailReportsState() async {
-        let past = await call("calendar_get_event", ["id": .string("ev-past")])
-        #expect(past.text.contains("ended"))
-
-        let running = await call("calendar_get_event", ["id": .string("ev-running")])
-        #expect(running.text.contains("in progress"))
-
-        let future = await call("calendar_get_event", ["id": .string("ev-future")])
-        #expect(future.text.contains("upcoming"))
-    }
-
-    /// EventKit cannot invite anyone, so attendees must be labelled read-only.
-    @Test("Attendees are shown as read-only")
-    func attendeesAreMarkedReadOnly() async {
-        let result = await call("calendar_get_event", ["id": .string("ev-past")])
-        #expect(result.text.contains("Aurora Fakeperson"))
-        #expect(result.text.contains("cannot invite"))
-    }
-
-    @Test("An unknown tool name is refused")
-    func unknownToolIsRefused() async {
-        let store = FakeEventStore(status: .notDetermined)
-        let result = await call("calendar_wipe_everything", store: store)
-        #expect(result.isError)
-        #expect(result.text == "'calendar_wipe_everything' is not a tool of this server.")
-        // Checked before access is asked for, so a mistyped name raises no dialog.
-        #expect(store.accessRequests == 0)
-    }
-
-    // MARK: Events over more than one day
-
-    @Test("An event over midnight shows both days, in a search row and in its record")
-    func eventOverMidnightShowsBothDays() async {
-        let store = FakeEventStore(events: [
-            Fixtures.event(
-                id: "ev-night", title: "Invented night shift",
-                start: Fixtures.date(2026, 8, 31, 22, 0), end: Fixtures.date(2026, 9, 1, 2, 0)),
-            Fixtures.event(
-                id: "ev-late", title: "Invented late call",
-                start: Fixtures.date(2026, 8, 30, 23, 0), end: Fixtures.date(2026, 8, 31, 0, 0)),
-        ])
-        let search = await call(
-            "calendar_search_events", ["from_date": "2026-08-30", "to_date": "2026-08-31"], store: store)
-        #expect(search.text.contains("Mon 31 Aug 2026  22:00–Tue 01 Sep 2026 02:00  Invented night shift"))
-        // Ending at the midnight after it, an event still ends on the day it started.
-        #expect(search.text.contains("Sun 30 Aug 2026  23:00–00:00"))
-
-        let record = await call("calendar_get_event", ["id": "ev-night"], store: store)
-        #expect(record.text.contains("when     Mon 31 Aug 2026, 22:00 – Tue 01 Sep 2026, 02:00 · America/New_York"))
-        let late = await call("calendar_get_event", ["id": "ev-late"], store: store)
-        #expect(late.text.contains("when     Sun 30 Aug 2026, 23:00–00:00 · America/New_York"))
-    }
-
-    @Test("A multi-day all-day event shows its first and last day; a one-day one shows its day")
-    func multiDayAllDayEventShowsItsLastDay() async {
-        // The end is the midnight after the last day: 1 to 3 September.
-        let store = FakeEventStore(events: [
-            Fixtures.event(
-                id: "ev-trip", title: "Invented trip", start: Fixtures.date(2026, 9, 1),
-                end: Fixtures.date(2026, 9, 4), isAllDay: true)
-        ] + Fixtures.events)
-        let search = await call(
-            "calendar_search_events", ["from_date": "2026-08-15", "to_date": "2026-09-02"], store: store)
-        #expect(search.text.contains("Tue 01 Sep 2026  all day to Thu 03 Sep 2026  Invented trip"))
-        let holidayRow = search.text.split(separator: "\n").first { $0.contains("Public holiday") }
-        #expect(holidayRow?.hasPrefix("Sat 15 Aug 2026  all day ") == true)
-        #expect(holidayRow?.contains(" to ") == false)
-
-        let record = await call("calendar_get_event", ["id": "ev-trip"], store: store)
-        #expect(record.text.contains("when     Tue 01 Sep 2026 – Thu 03 Sep 2026 · all day"))
-        let holiday = await call("calendar_get_event", ["id": "ev-holiday"], store: store)
-        #expect(holiday.text.contains("when     Sat 15 Aug 2026 · all day"))
-    }
-
-    @Test("The recreate call a delete prints makes the same days of an all-day event")
-    func deletedAllDayEventRecreatesTheSameDays() async throws {
-        let trip = Fixtures.event(
-            id: "ev-trip", title: "Invented trip", start: Fixtures.date(2026, 9, 1),
-            end: Fixtures.date(2026, 9, 4), calendarTitle: "Personal", isAllDay: true)
-        let store = FakeEventStore(events: [trip])
-        let deleted = await call("calendar_delete_event", ["id": "ev-trip", "confirm": true], store: store)
-        #expect(deleted.text.contains("  start    2026-09-01\n  end      2026-09-04"))
-
-        let recreated = await call(
-            "calendar_create_event",
-            ["calendar": "Personal", "title": "Invented trip", "start": "2026-09-01", "end": "2026-09-04"],
-            store: store)
-        #expect(!recreated.isError)
-        let event = try #require(store.events.last)
-        #expect(event.isAllDay && event.start == trip.start && event.end == trip.end)
-    }
-
-    // MARK: Search filters
-
-    @Test("query matches the title, the location and the notes, whatever the case")
-    func queryMatchesTitleLocationAndNotes() async {
-        let start = Fixtures.date(2026, 8, 20, 9, 0)
-        let store = FakeEventStore(events: [
-            Fixtures.event(id: "ev-title", title: "Invented PLANNING", start: start, end: start.addingTimeInterval(3600)),
-            Fixtures.event(
-                id: "ev-place", title: "Invented visit", start: start, end: start.addingTimeInterval(3600),
-                location: "Planning office"),
-            Fixtures.event(
-                id: "ev-notes", title: "Invented call", start: start, end: start.addingTimeInterval(3600),
-                notes: "About the planning."),
-            Fixtures.event(id: "ev-other", title: "Invented lunch", start: start, end: start.addingTimeInterval(3600)),
-        ])
-        let result = await call(
-            "calendar_search_events",
-            ["from_date": "2026-08-20", "to_date": "2026-08-20", "query": "planning"], store: store)
-        #expect(result.text.hasPrefix("3 events · "))
-        for id in ["ev-title", "ev-place", "ev-notes"] { #expect(result.text.contains("id=\(id)\n") || result.text.hasSuffix("id=\(id)"), "\(id)") }
-        #expect(!result.text.contains("id=ev-other"))
-    }
-
-    @Test("calendars keeps the events of the calendars it names")
-    func calendarsFilterKeepsTheNamedCalendars() async {
-        let result = await call(
-            "calendar_search_events",
-            ["from_date": "2026-08-01", "to_date": "2026-08-31", "calendars": ["Personal", "Holidays"]])
-        #expect(result.text.hasPrefix("2 events · "))
-        #expect(result.text.contains("id=ev-future") && result.text.contains("id=ev-holiday"))
-        #expect(!result.text.contains("[Work]"))
-    }
-
-    @Test("A calendar name that matches no calendar is refused, alone or beside one that does")
-    func unknownSearchCalendarIsRefused() async {
-        let expected = ToolError.calendarNotFound(
-            title: "Nope", available: ["Holidays", "Personal", "Work"], writableOnly: false
-        ).message
-        for names: Value in [["Nope"], ["Work", "Nope"]] {
-            let store = FakeEventStore()
-            let result = await call("calendar_search_events", ["calendars": names], store: store)
-            #expect(result.isError)
-            #expect(result.text == expected)
-            #expect(store.searches.isEmpty)
-        }
-    }
-
-    // MARK: Two calendars of one name
-
-    private static let sharedName = FakeEventStore(
-        calendars: Fixtures.calendars + [
-            CalendarInfo(title: "Work", sourceName: "Exchange", isWritable: true, isDefaultForNewEvents: false)
-        ])
-
-    private static let visit: [String: Value] = [
-        "calendar": "Work", "title": "Invented visit", "start": "2026-09-01T09:00", "end": "2026-09-01T10:00",
-    ]
-
-    @Test("A calendar name two accounts share is refused until an account says which")
-    func ambiguousCalendarNeedsAnAccount() async throws {
-        let store = FakeEventStore(calendars: Self.sharedName.calendarList)
-        let before = store.events.count
-        let ambiguous = await call("calendar_create_event", Self.visit, store: store)
-        #expect(ambiguous.text == ToolError.calendarAmbiguous(title: "Work", accounts: ["Exchange", "iCloud"]).message)
-        let moved = await call("calendar_update_event", ["id": "ev-future", "calendar": "Work"], store: store)
-        #expect(moved.text == ambiguous.text)
-        #expect(store.events.count == before && store.updated.isEmpty)
-
-        let created = await call(
-            "calendar_create_event", Self.visit.merging(["account": "Exchange"]) { _, new in new }, store: store)
-        #expect(!created.isError)
-        let event = try #require(store.events.last)
-        #expect(event.calendarTitle == "Work" && event.calendarAccount == "Exchange")
-
-        let movedThere = await call(
-            "calendar_update_event", ["id": "ev-future", "calendar": "Work", "account": "Exchange"], store: store)
-        #expect(!movedThere.isError)
-        #expect(store.events.first { $0.id.seriesIdentifier == "ev-future" }?.calendarAccount == "Exchange")
-    }
-
-    @Test("An account that holds no calendar of that name is refused, and so is an account without a calendar")
-    func accountMustNameTheCalendarsAccount() async {
-        let store = FakeEventStore(calendars: Self.sharedName.calendarList)
-        let wrong = await call(
-            "calendar_create_event", Self.visit.merging(["account": "Nope"]) { _, new in new }, store: store)
-        #expect(wrong.text == ToolError.accountNotFound(title: "Work", account: "Nope", accounts: ["Exchange", "iCloud"]).message)
-        let alone = await call("calendar_update_event", ["id": "ev-future", "account": "Exchange"], store: store)
-        #expect(alone.text == ToolError.accountWithoutCalendar.message)
-        #expect(store.updated.isEmpty && store.events.count == Fixtures.events.count)
-    }
-
-    @Test("Two calendars of one name in one account are refused without suggesting an account")
-    func indistinguishableCalendarsAreRefused() async {
-        let store = FakeEventStore(
-            calendars: Fixtures.calendars + [
-                CalendarInfo(title: "Work", sourceName: "iCloud", isWritable: true, isDefaultForNewEvents: false)
-            ])
-        let result = await call(
-            "calendar_create_event", Self.visit.merging(["account": "iCloud"]) { _, new in new }, store: store)
-        #expect(result.text == ToolError.calendarIndistinguishable(title: "Work", account: "iCloud").message)
-        #expect(store.events.count == Fixtures.events.count)
-    }
-
-    // MARK: URLs
-
-    @Test("A URL that cannot be read is refused on create and on update, never dropped")
-    func unreadableURLIsRefused() async {
-        let expected = "Argument 'url' is not valid: \"http://[::1\" is not a URL"
-        let store = FakeEventStore()
-        let created = await call(
-            "calendar_create_event",
-            ["calendar": "Personal", "title": "X", "start": "2026-09-01T09:00", "end": "2026-09-01T10:00",
-             "url": "http://[::1"], store: store)
-        #expect(created.text == expected)
-        let updated = await call("calendar_update_event", ["id": "ev-future", "url": "http://[::1"], store: store)
-        #expect(updated.text == expected)
-        #expect(store.events.count == Fixtures.events.count && store.updated.isEmpty)
-
-        let set = await call("calendar_update_event", ["id": "ev-future", "url": "https://example.com/a"], store: store)
-        #expect(!set.isError)
-        #expect(store.events.first { $0.id.seriesIdentifier == "ev-future" }?.url == "https://example.com/a")
-    }
-
-    // MARK: Emptying fields
-
-    @Test("An update with \"\" empties location, notes and url, and [] removes every alarm")
-    func updateEmptiesFields() async throws {
-        let start = Fixtures.date(2026, 8, 20, 9, 0)
-        let store = FakeEventStore(events: [
-            Fixtures.event(
-                id: "ev-full", title: "Invented full", start: start, end: start.addingTimeInterval(3600),
-                location: "Invented place", notes: "Invented notes", url: "https://example.com",
-                alarms: [-15, -60])
-        ])
-        let result = await call(
-            "calendar_update_event",
-            ["id": "ev-full", "location": "", "notes": "", "url": "", "alarms": []], store: store)
-        #expect(result.text.hasPrefix("Updated event 'Invented full' in Work. Fields changed: location, notes, url, alarms.\n"))
-        let event = try #require(store.events.first)
-        #expect(event.location == nil && event.notes == nil && event.url == nil)
-        #expect(event.alarmOffsetsMinutes.isEmpty)
-    }
-
-    @Test("span reaches the store, and the receipt says which occurrences changed")
-    func spanReachesTheStoreAndTheReceipt() async {
-        let id = Value.string(Fixtures.events.first { $0.isRecurring }!.id.encoded)
-        let later = FakeEventStore()
-        let future = await call(
-            "calendar_update_event", ["id": id, "title": "Invented rename", "span": "future"], store: later)
-        #expect(later.updated.first?.span == .future)
-        #expect(future.text.hasPrefix("Updated event 'Invented rename' in Work (this and later occurrences). Fields changed: title.\n"))
-
-        let one = FakeEventStore()
-        let this = await call("calendar_update_event", ["id": id, "title": "Invented rename"], store: one)
-        #expect(one.updated.first?.span == .this)
-        #expect(this.text.hasPrefix("Updated event 'Invented rename' in Work (this occurrence only). Fields changed: title.\n"))
-    }
-
-    @Test("create refuses an alarm further from the start than the reach, and takes one at it")
-    func createAlarmReach() async {
-        let days = Configuration.alarmReachDays
-        let store = FakeEventStore()
-        let arguments: [String: Value] = [
-            "calendar": "Personal", "title": "Invented visit", "start": "2026-09-01T09:00",
-            "end": "2026-09-01T10:00",
-        ]
-        let tooFar = await call(
-            "calendar_create_event", arguments.merging(["alarms": [.string("-\(days + 1)d")]]) { _, new in new },
-            store: store)
-        #expect(tooFar.text == ToolError.alarmTooFar.message)
-        #expect(store.events.count == Fixtures.events.count)
-        let atTheReach = await call(
-            "calendar_create_event", arguments.merging(["alarms": [.string("-\(days)d")]]) { _, new in new },
-            store: store)
-        #expect(!atTheReach.isError)
-        #expect(store.events.last?.alarmOffsetsMinutes == [-days * 1440])
+        let result = await call(ToolCatalog.deleteName, ["eventIdentifier": "ev-past", "confirm": true], store: store)
+        let removed = result.json["removed"] as? [String: Any]
+        #expect(removed?["title"] as? String == "Quarterly review")
+        #expect(removed?["notes"] as? String == "Prepare Q2 figures.")
+        #expect((removed?["attendees"] as? [Any])?.count == 1)
+        #expect(store.deleted.map(\.id.eventIdentifier) == ["ev-past"])
     }
 }

@@ -15,15 +15,29 @@ Not affiliated with or endorsed by Apple Inc.
 
 ## Tools
 
-| Tool | What it does |
-|---|---|
-| `calendar_status` | Checks whether this server has permission to reach Calendar. It reads no events. |
-| `calendar_list_calendars` | Lists the calendars of every account. |
-| `calendar_search_events` | Finds events between 'from_date' and 'to_date', both days included, and from today onwards when neither is given. 'from_date' alone runs on with no end; 'to_date' alone covers the 1464 days up to it. 'query' matches text in the title, the location and the notes; 'calendars' matches the calendar name. One call looks at no more than 1464 days, oldest first, and stops as soon as its page is full. |
-| `calendar_get_event` | Reads one event by its id. For a repeating series the id encodes which occurrence is meant, so it cannot be shortened or rebuilt by hand. |
-| `calendar_create_event` | Adds one event to a calendar: a single event with no recurrence and no attendees, which EventKit does not let a program add. It is all-day when 'start' and 'end' are both plain days (2026-08-12), and timed otherwise. A date in the past is accepted. |
-| `calendar_update_event` | Changes fields of one event, whether it is past, in progress or upcoming. A field left out stays as it is; "" empties location, notes or url, and [] removes every alarm. On a repeating series, 'span' sets whether the change reaches one occurrence or that one and all later ones. |
-| `calendar_delete_event` | Permanently deletes one event, whether it is past, in progress or upcoming. It cannot be undone, and nothing can read the event afterwards. On a repeating series, 'span' sets whether one occurrence or that one and every later one is removed. |
+Every argument and every key of a result is the EventKit property it maps to, with
+EventKit's type: enumerations by their Swift case names (`busy`, `weekly`,
+`futureEvents`), dates in ISO 8601, alarm offsets in seconds, colours as sRGB components.
+Results are JSON. The one argument that is not EventKit's own is `query` in
+`calendar_search_events`, a text filter applied to what EventKit returns.
+
+| Tool | EventKit | What it does |
+|---|---|---|
+| `calendar_status` | `authorizationStatus(for:)` | Reports the permission without asking for it, and the sizes results keep to. |
+| `calendar_list_sources` | `sources`, `delegateSources` | Lists the accounts that hold calendars. |
+| `calendar_list_calendars` | `calendars(for: .event)`, `defaultCalendarForNewEvents` | Lists the event calendars with every `EKCalendar` property. |
+| `calendar_create_calendar` | `saveCalendar(_:commit:)` | Creates an event calendar in a source. |
+| `calendar_update_calendar` | `saveCalendar(_:commit:)` | Changes a calendar's title or colour. |
+| `calendar_delete_calendar` | `removeCalendar(_:commit:)` | Removes a calendar and every event in it. Requires `confirm=true`. |
+| `calendar_refresh_sources` | `refreshSourcesIfNecessary()` | Asks EventKit to pull new data from the accounts' servers. |
+| `calendar_search_events` | `predicateForEvents(withStart:end:calendars:)` | Finds the events that overlap a range, a page at a time. |
+| `calendar_get_event` | `event(withIdentifier:)`, `calendarItems(withExternalIdentifier:)` | Reads one event with every property EventKit gives. |
+| `calendar_create_event` | `save(_:span:commit:)` | Saves a new event: time zone, location, availability, alarms, recurrence rules. |
+| `calendar_update_event` | `save(_:span:commit:)` | Changes an event, or an occurrence and the later ones. |
+| `calendar_delete_event` | `remove(_:span:commit:)` | Deletes an event, or an occurrence and the later ones. Requires `confirm=true`. |
+
+An occurrence of a repeating event is addressed as EventKit addresses it: its
+`eventIdentifier`, which every occurrence shares, and its `occurrenceDate`.
 
 ## Install
 
@@ -73,22 +87,18 @@ otool -P extension/server/apple-calendar-mcp | grep NSCalendarsFullAccessUsageDe
 
 ## Known limits
 
-- **No repeating events can be created**, and no attendees invited. Both are EventKit
-  limitations, not choices.
-- **A recurring event cannot change calendar.** Its calendar belongs to the whole series,
-  and EventKit cannot hold one occurrence in a different calendar from the rest, so the
-  server refuses the move rather than guess what it would do to the series. Move it in
-  Calendar.app.
-- **Identifiers are not durable.** Resynchronising an account can regenerate them, which
-  is why every workflow starts with a search.
-- **An event that started before the searched range** appears with its real start date and
-  an `ongoing` marker. It genuinely overlaps the range; the marker exists so that does not
-  read as a bug.
+These are EventKit's, and the server reports them rather than working around them.
+
+- **Attendees, the organizer and `status` are read only.** EventKit cannot invite anyone
+  or cancel an event; to cancel, delete it.
+- **Alarms that open a URL** cannot be created or changed since OS X 10.9 (`EKAlarm.h`).
+- **Identifiers are not durable.** EventKit can change an `eventIdentifier` when an event
+  moves calendar or an account resynchronises, which is why every workflow starts with a
+  search. `calendarItemExternalIdentifier` is the server's own and more stable.
 - **A search cannot say how many events match when it stops at a full page** before the end
-  of a range longer than 366 days: it says that more exist and how to get them. A range
-  inside 366 days always gets an exact total.
-- **`calendar_delete_event` cuts a record longer than 38,000 characters**, and says so first. The
-  rest is gone with the event.
+  of a range longer than 366 days: it says that more exist and how to get them.
+- **`calendar_delete_event` cuts a record longer than 38,000 characters**, and says so first.
+  The rest is gone with the event.
 
 ## Development
 
