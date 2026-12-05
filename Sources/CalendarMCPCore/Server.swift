@@ -3,7 +3,7 @@ import Foundation
 public enum CalendarMCPServer {
 
     public static let name = "apple-calendar-mcp"
-    public static let version = "1.0.0"
+    public static let version = "2.0.0"
 
     /// Returned from `initialize`. It carries what per-tool descriptions cannot state
     /// once: the id workflow, that results come in pages, and where policy actually lives.
