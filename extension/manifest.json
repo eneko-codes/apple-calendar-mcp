@@ -1,0 +1,92 @@
+{
+  "manifest_version": "0.3",
+  "name": "apple-calendar-mcp",
+  "display_name": "Apple Calendar",
+  "version": "1.0.0",
+  "description": "Read and manage macOS Calendar events and calendars through EventKit",
+  "long_description": "A local MCP server written in Swift that gives Claude access to the Calendar app on this Mac through EventKit, Apple's calendar framework, and nothing else.\n\nThere is no network, no account and no API key. iCloud is only the sync engine that fills the local calendar store. The gate is macOS privacy consent: the first tool that reads calendars makes macOS ask, and the grant appears under System Settings → Privacy & Security → Calendars. Full access is required, because write-only access cannot read an event before changing it.\n\nEvery name is EventKit's: arguments and results use EKEvent, EKCalendar and EKSource property names and values, enumerations by their Swift case names, dates in ISO 8601 and alarm offsets in seconds. Results are JSON, and each identifier is shown beside the title a person knows.\n\nIt covers what EventKit lets a program do: sources and calendars (create, rename, recolor, delete), events with time zones, floating and all-day events, structured locations, availability, alarms of every kind EventKit can create, and recurrence rules. Attendees, the organizer and an event's status are read only, because EventKit cannot write them. Asking the accounts to synchronise is a tool of its own.\n\nDeleting a calendar or an event requires confirm=true and expected_name, the title it has now; moving an event to another calendar requires expected_name too. A mismatch changes nothing.\n\nEvery result is bounded. Rows come one page at a time, and a long event one window at a time; when a result does not hold everything, its first lines say how much there is and the exact arguments that return the rest (limit and offset, or character_offset and max_characters). A search looks at no more than 1464 days in one call and says where it stopped and how to continue. A size outside its range is moved to the nearest allowed value, and the result says which one was used; a date that does not exist is refused.\n\nEvery call is bounded too: one that has not finished after 30 seconds is abandoned and answered with an error that says so.\n\nEvery call is logged, reads included, to ~/Library/Logs/codes.eneko.mcp/apple-calendar-mcp-<date>.jsonl, readable by your account only and kept for 90 days. A line holds the tool, the titles and identifiers of what it touched, the outcome and the duration, never the text of an event or a search.\n\nNot affiliated with or endorsed by Apple Inc.",
+  "author": {
+    "name": "eneko-codes",
+    "url": "https://github.com/eneko-codes"
+  },
+  "homepage": "https://github.com/eneko-codes/apple-calendar-mcp",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/eneko-codes/apple-calendar-mcp"
+  },
+  "license": "MIT",
+  "icon": "icon.png",
+  "keywords": [
+    "calendar",
+    "events",
+    "eventkit",
+    "macos",
+    "apple",
+    "schedule"
+  ],
+  "server": {
+    "type": "binary",
+    "entry_point": "server/apple-calendar-mcp",
+    "mcp_config": {
+      "command": "${__dirname}/server/apple-calendar-mcp",
+      "args": [],
+      "env": {}
+    }
+  },
+  "tools": [
+    {
+      "name": "calendar_status",
+      "description": "Checks whether this server may reach Calendar, without asking macOS. Reads nothing."
+    },
+    {
+      "name": "calendar_list_sources",
+      "description": "Lists every EKSource, the accounts that hold calendars, delegated ones included."
+    },
+    {
+      "name": "calendar_list_calendars",
+      "description": "Lists every EKCalendar that holds events, or with sourceIdentifiers only those of the sources named, as EKEventStore(sources:) does; that reaches the calendars of delegated sources too."
+    },
+    {
+      "name": "calendar_create_calendar",
+      "description": "Creates an event calendar in a source, with EKEventStore.saveCalendar. Some sources do not allow calendars to be added, and EventKit refuses then. The account syncs the new calendar to every device; calendar_delete_calendar undoes it."
+    },
+    {
+      "name": "calendar_update_calendar",
+      "description": "Changes a calendar's title or color, with EKEventStore.saveCalendar. EventKit refuses a calendar that isImmutable. The previous values are overwritten and this server cannot restore them; the account syncs the change to every device."
+    },
+    {
+      "name": "calendar_delete_calendar",
+      "description": "Permanently removes a calendar and every event in it, with EKEventStore.removeCalendar. It cannot be undone, and the account syncs the removal to every device. EventKit refuses a calendar that isImmutable. A calendar whose allowedEntityTypes holds reminder as well as event is a mixed one: without access to Reminders EventKit removes only its events and keeps the calendar."
+    },
+    {
+      "name": "calendar_refresh_sources",
+      "description": "Starts a synchronisation: asks every account that holds calendars to pull new data from its server, with EKEventStore.refreshSourcesIfNecessary. EventKit decides whether one is necessary, and it finishes after the call returns, so events and calendars read afterwards can differ from those read before. The call itself creates, changes and deletes nothing."
+    },
+    {
+      "name": "calendar_search_events",
+      "description": "Finds the events that overlap a range, with EKEventStore.predicateForEvents, which filters by date and calendar only; the optional text filter query is this server's own. One call looks at no more than 1464 days, oldest first."
+    },
+    {
+      "name": "calendar_get_event",
+      "description": "Reads one EKEvent by eventIdentifier (and occurrenceDate for an occurrence of a repeating event), by calendarItemIdentifier, or by calendarItemExternalIdentifier, the server's own identifier, which is the same on every device. Pass exactly one of the three."
+    },
+    {
+      "name": "calendar_create_event",
+      "description": "Saves a new EKEvent, repeating when it has recurrenceRules. EventKit cannot invite attendees, so an event made here has none. The account syncs it to every device; calendar_delete_event undoes it."
+    },
+    {
+      "name": "calendar_update_event",
+      "description": "Changes properties of one EKEvent and saves it. A property left out stays as it is. On a repeating event, span thisEvent (the default) changes only the occurrence named by occurrenceDate, and futureEvents that occurrence and every later one. The previous values are overwritten and this server cannot restore them; the account syncs the change to every device."
+    },
+    {
+      "name": "calendar_delete_event",
+      "description": "Permanently removes one EKEvent. For a repeating event, span thisEvent (the default) removes only the occurrence named by occurrenceDate and leaves the rest of the series, and futureEvents removes that occurrence and every later one; an event that does not repeat is removed whole. It cannot be undone, the account syncs the removal to every device, and nothing can read the event afterwards."
+    }
+  ],
+  "compatibility": {
+    "claude_desktop": ">=0.10.0",
+    "platforms": [
+      "darwin"
+    ]
+  }
+}
