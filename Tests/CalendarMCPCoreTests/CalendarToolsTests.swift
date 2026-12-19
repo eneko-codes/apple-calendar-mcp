@@ -938,7 +938,7 @@ struct CalendarToolsTests {
         let tools = CalendarTools(store: FakeEventStore(), calendar: Fixtures.calendar)
         let handler = CalendarMCPServer.handler(tools: tools, log: { line in lines.withLock { $0.append(line) } })
         _ = await handler.respond(
-            to: #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"calendar_delete_event","arguments":{"eventIdentifier":"ev-past","expected_name":"Quarterly review","confirm":true}}}"#)
+            to: #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"calendar_delete_event","arguments":{"eventIdentifier":"ev-past","expected_name":"Quarterly review","confirm":true}}}"#)
         let written = lines.withLock { $0 }
         #expect(written.count == 2)
         let first = try #require(written.first)
