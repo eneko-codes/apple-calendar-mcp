@@ -10,22 +10,23 @@ Not affiliated with or endorsed by Apple Inc.
 
 | Tool | What it does |
 |---|---|
-| `calendar_status` | Checks whether this server may reach Calendar, without asking macOS. Reads nothing. |
-| `calendar_list_sources` | Lists every EKSource, the accounts that hold calendars, delegated ones included. |
-| `calendar_list_calendars` | Lists every EKCalendar that holds events, or with sourceIdentifiers only those of the sources named, as EKEventStore(sources:) does; that reaches the calendars of delegated sources too. |
-| `calendar_create_calendar` | Creates an event calendar in a source, with EKEventStore.saveCalendar. Some sources do not allow calendars to be added, and EventKit refuses then. The account syncs the new calendar to every device; calendar_delete_calendar undoes it. |
-| `calendar_update_calendar` | Changes a calendar's title or color, with EKEventStore.saveCalendar. EventKit refuses a calendar that isImmutable. The previous values are overwritten and this server cannot restore them; the account syncs the change to every device. |
-| `calendar_delete_calendar` | Permanently removes a calendar and every event in it, with EKEventStore.removeCalendar. It cannot be undone, and the account syncs the removal to every device. EventKit refuses a calendar that isImmutable. A calendar whose allowedEntityTypes holds reminder as well as event is a mixed one: without access to Reminders EventKit removes only its events and keeps the calendar. |
-| `calendar_refresh_sources` | Starts a synchronisation: asks every account that holds calendars to pull new data from its server, with EKEventStore.refreshSourcesIfNecessary. EventKit decides whether one is necessary, and it finishes after the call returns, so events and calendars read afterwards can differ from those read before. The call itself creates, changes and deletes nothing. |
-| `calendar_search_events` | Finds the events that overlap a range, with EKEventStore.predicateForEvents, which filters by date and calendar only; the optional text filter query is this server's own. One call looks at no more than 1464 days, oldest first. |
-| `calendar_get_event` | Reads one EKEvent by eventIdentifier (and occurrenceDate for an occurrence of a repeating event), by calendarItemIdentifier, or by calendarItemExternalIdentifier, the server's own identifier, which is the same on every device. Pass exactly one of the three. |
-| `calendar_create_event` | Saves a new EKEvent, repeating when it has recurrenceRules. EventKit cannot invite attendees, so an event made here has none. The account syncs it to every device; calendar_delete_event undoes it. |
-| `calendar_update_event` | Changes properties of one EKEvent and saves it. A property left out stays as it is. On a repeating event, span thisEvent (the default) changes only the occurrence named by occurrenceDate, and futureEvents that occurrence and every later one. The previous values are overwritten and this server cannot restore them; the account syncs the change to every device. |
-| `calendar_delete_event` | Permanently removes one EKEvent. For a repeating event, span thisEvent (the default) removes only the occurrence named by occurrenceDate and leaves the rest of the series, and futureEvents removes that occurrence and every later one; an event that does not repeat is removed whole. It cannot be undone, the account syncs the removal to every device, and nothing can read the event afterwards. |
+| `calendar_status` | Reports whether this server has access to Calendar and its own limits. |
+| `calendar_list_sources` | Lists the accounts that hold calendars, delegated ones included. |
+| `calendar_list_calendars` | Lists the event calendars, all or only those of the given sources. |
+| `calendar_create_calendar` | Creates an event calendar in a source. |
+| `calendar_update_calendar` | Changes the title or the color of a calendar. |
+| `calendar_delete_calendar` | Deletes a calendar and every event in it. |
+| `calendar_refresh_sources` | Asks every calendar account to pull new data from its server. |
+| `calendar_search_events` | Finds the events that overlap a date range, optionally within given calendars and by text. |
+| `calendar_get_event` | Reads one event with its attendees, alarms and recurrence. |
+| `calendar_create_event` | Creates an event, repeating when it has recurrence rules. |
+| `calendar_update_event` | Changes properties of one event or of its occurrences. |
+| `calendar_move_event` | Moves one event to another calendar. |
+| `calendar_delete_event` | Deletes one event, or one occurrence of a repeating event and optionally every later one. |
 
 The arguments that are not EventKit's own are the paging ones (`limit`, `offset`, `character_offset`, `max_characters`), `confirm`, `expected_name` and one declared exception: `query` in `calendar_search_events`. EventKit has no text search, so the server keeps, among the events its predicate returned for the date range and calendars, those whose title, location, notes or url contain the text, ignoring case and diacritics.
 
-Each tool is its own permission switch in Claude, so reading, writing and deleting are chosen separately. Deleting a calendar or an event requires `confirm=true` and `expected_name`, the title it has now; moving an event to another calendar with `calendar_update_event` requires `expected_name` too. A title that differs changes nothing and is answered with both titles. An occurrence of a repeating event is addressed by its `eventIdentifier` and `occurrenceDate`, and `expected_name` is the series' title. Every result shows the title of each calendar, source and event beside its identifier, and an occurrence is named with its title and date in the log.
+Each tool is its own permission switch in Claude, so reading, writing and deleting are chosen separately. Deleting a calendar or an event requires `confirm=true` and `expected_name`, the title it has now; moving an event to another calendar is its own tool, `calendar_move_event`, which requires `expected_name` too, and `calendar_update_event` refuses `calendarIdentifier`. A title that differs changes nothing and is answered with both titles. An occurrence of a repeating event is addressed by its `eventIdentifier` and `occurrenceDate`, and `expected_name` is the series' title. Every result shows the title of each calendar, source and event beside its identifier, and an occurrence is named with its title and date in the log.
 
 ## What it can reach
 

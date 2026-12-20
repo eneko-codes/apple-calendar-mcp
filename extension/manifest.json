@@ -36,51 +36,55 @@
   "tools": [
     {
       "name": "calendar_status",
-      "description": "Checks whether this server may reach Calendar, without asking macOS. Reads nothing."
+      "description": "Reports whether this server has access to Calendar and its own limits."
     },
     {
       "name": "calendar_list_sources",
-      "description": "Lists every EKSource, the accounts that hold calendars, delegated ones included."
+      "description": "Lists the accounts that hold calendars, delegated ones included."
     },
     {
       "name": "calendar_list_calendars",
-      "description": "Lists every EKCalendar that holds events, or with sourceIdentifiers only those of the sources named, as EKEventStore(sources:) does; that reaches the calendars of delegated sources too."
+      "description": "Lists the event calendars, all or only those of the given sources."
     },
     {
       "name": "calendar_create_calendar",
-      "description": "Creates an event calendar in a source, with EKEventStore.saveCalendar. Some sources do not allow calendars to be added, and EventKit refuses then. The account syncs the new calendar to every device; calendar_delete_calendar undoes it."
+      "description": "Creates an event calendar in a source."
     },
     {
       "name": "calendar_update_calendar",
-      "description": "Changes a calendar's title or color, with EKEventStore.saveCalendar. EventKit refuses a calendar that isImmutable. The previous values are overwritten and this server cannot restore them; the account syncs the change to every device."
+      "description": "Changes the title or the color of a calendar."
     },
     {
       "name": "calendar_delete_calendar",
-      "description": "Permanently removes a calendar and every event in it, with EKEventStore.removeCalendar. It cannot be undone, and the account syncs the removal to every device. EventKit refuses a calendar that isImmutable. A calendar whose allowedEntityTypes holds reminder as well as event is a mixed one: without access to Reminders EventKit removes only its events and keeps the calendar."
+      "description": "Deletes a calendar and every event in it."
     },
     {
       "name": "calendar_refresh_sources",
-      "description": "Starts a synchronisation: asks every account that holds calendars to pull new data from its server, with EKEventStore.refreshSourcesIfNecessary. EventKit decides whether one is necessary, and it finishes after the call returns, so events and calendars read afterwards can differ from those read before. The call itself creates, changes and deletes nothing."
+      "description": "Asks every calendar account to pull new data from its server."
     },
     {
       "name": "calendar_search_events",
-      "description": "Finds the events that overlap a range, with EKEventStore.predicateForEvents, which filters by date and calendar only; the optional text filter query is this server's own. One call looks at no more than 1464 days, oldest first."
+      "description": "Finds the events that overlap a date range, optionally within given calendars and by text."
     },
     {
       "name": "calendar_get_event",
-      "description": "Reads one EKEvent by eventIdentifier (and occurrenceDate for an occurrence of a repeating event), by calendarItemIdentifier, or by calendarItemExternalIdentifier, the server's own identifier, which is the same on every device. Pass exactly one of the three."
+      "description": "Reads one event with its attendees, alarms and recurrence."
     },
     {
       "name": "calendar_create_event",
-      "description": "Saves a new EKEvent, repeating when it has recurrenceRules. EventKit cannot invite attendees, so an event made here has none. The account syncs it to every device; calendar_delete_event undoes it."
+      "description": "Creates an event, repeating when it has recurrence rules."
     },
     {
       "name": "calendar_update_event",
-      "description": "Changes properties of one EKEvent and saves it. A property left out stays as it is. On a repeating event, span thisEvent (the default) changes only the occurrence named by occurrenceDate, and futureEvents that occurrence and every later one. The previous values are overwritten and this server cannot restore them; the account syncs the change to every device."
+      "description": "Changes properties of one event or of its occurrences."
+    },
+    {
+      "name": "calendar_move_event",
+      "description": "Moves one event to another calendar."
     },
     {
       "name": "calendar_delete_event",
-      "description": "Permanently removes one EKEvent. For a repeating event, span thisEvent (the default) removes only the occurrence named by occurrenceDate and leaves the rest of the series, and futureEvents removes that occurrence and every later one; an event that does not repeat is removed whole. It cannot be undone, the account syncs the removal to every device, and nothing can read the event afterwards."
+      "description": "Deletes one event, or one occurrence of a repeating event and optionally every later one."
     }
   ],
   "compatibility": {

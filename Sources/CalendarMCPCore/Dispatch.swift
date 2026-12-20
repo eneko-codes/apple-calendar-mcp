@@ -82,6 +82,10 @@ public struct CalendarTools: ToolHandler {
         }
         let taken = (tool.inputSchema.objectValue?["properties"]?.objectValue ?? [:]).keys.sorted()
         if let stray = (parameters.arguments ?? [:]).keys.sorted().first(where: { !taken.contains($0) }) {
+            if tool.name == ToolCatalog.updateName, stray == "calendarIdentifier" {
+                throw ToolError.badArgument(
+                    name: stray, reason: "an event is moved to another calendar by \(ToolCatalog.moveName)")
+            }
             throw ToolError.unknownArgument(name: stray, tool: tool.name, taken: taken)
         }
         if parameters.name == ToolCatalog.statusName { return status() }
@@ -100,6 +104,7 @@ public struct CalendarTools: ToolHandler {
         case ToolCatalog.getName: return try await get(arguments)
         case ToolCatalog.createName: return try await create(arguments)
         case ToolCatalog.updateName: return try await update(arguments)
+        case ToolCatalog.moveName: return try await move(arguments)
         case ToolCatalog.deleteName: return try await delete(arguments)
         default: throw ToolError.unknownTool(parameters.name)
         }
@@ -513,15 +518,29 @@ public struct CalendarTools: ToolHandler {
         guard !changes.isEmpty else { throw ToolError.nothingToUpdate }
         guard let existing = try await store.event(id) else { throw ToolError.eventNotFound(id) }
         concerning(object(existing))
-        if arguments.isGiven("expected_name") {
-            try requireName(try arguments.expectedName(), is: existing.title, kind: "event")
-        }
         guard existing.calendar.allowsContentModifications else {
             throw ToolError.calendarReadOnly(title: existing.calendar.title)
         }
-        if let identifier = changes.calendarIdentifier { try await requireWritable(identifier) }
         let updated = try await store.updateEvent(id, changes: changes, span: span)
         return ToolReply(receipt(updated, changed: changes.changedFields), objects: [object(updated)])
+    }
+
+    private func move(_ arguments: Arguments) async throws -> ToolReply {
+        let id = try arguments.eventID()
+        let span = try arguments.span()
+        let target = try arguments.requiredString("calendarIdentifier")
+        let expected = try arguments.expectedName()
+        guard let existing = try await store.event(id) else { throw ToolError.eventNotFound(id) }
+        concerning(object(existing))
+        try requireName(expected, is: existing.title, kind: "event")
+        guard existing.calendar.allowsContentModifications else {
+            throw ToolError.calendarReadOnly(title: existing.calendar.title)
+        }
+        try await requireWritable(target)
+        var changes = EventChanges()
+        changes.calendarIdentifier = target
+        let moved = try await store.updateEvent(id, changes: changes, span: span)
+        return ToolReply(receipt(moved, changed: changes.changedFields), objects: [object(moved)])
     }
 
     private func delete(_ arguments: Arguments) async throws -> ToolReply {

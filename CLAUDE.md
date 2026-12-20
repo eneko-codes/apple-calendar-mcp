@@ -16,7 +16,7 @@ The one declared exception to using EventKit alone is `query` in `calendar_searc
 
 ## Architecture
 
-Sizes are constants in `Configuration`; schemas, descriptions, instructions and `calendar_status` quote them by interpolation. `BoundsTests` holds every bound, notice and length; a new listing takes `limit` and `offset` through `Arguments.page` and gets an entry in its `listings`.
+Sizes are constants in `Configuration`; schemas and `calendar_status` quote them by interpolation. `BoundsTests` holds every bound, notice and length; a new listing takes `limit` and `offset` through `Arguments.page` and gets an entry in its `listings`.
 
 `calendar_search_events` pages at the source. EventKit has no cursor, no order and silently shortens a query longer than four years (`EKEventStore.h`), so `CalendarTools.scan` walks the range in pieces of `Configuration.scanChunkDays`, oldest first, sorts each piece, and stops when the page is full, the range ends, `Configuration.longestScanDays` have been looked at or `Configuration.scanBudget` has run out. Which of the four it was decides the notice. `endDate` is not included, as in the predicate.
 

@@ -47,7 +47,6 @@ struct BoundsTests {
     private struct Listing: Sendable, CustomTestStringConvertible {
         var tool: String
         var things: String
-        var statedDefault: String
         var limits: ClosedRange<Int>
         var defaultLimit: Int
         var arguments: [String: Value] = [:]
@@ -67,7 +66,6 @@ struct BoundsTests {
 
     private static let sources = Listing(
         tool: ToolCatalog.listSourcesName, things: "sources",
-        statedDefault: "\(Configuration.defaultSourceLimit) sources to a page",
         limits: Configuration.sourceLimitRange, defaultLimit: Configuration.defaultSourceLimit,
         store: { count in
             FakeEventStore(
@@ -81,7 +79,6 @@ struct BoundsTests {
 
     private static let calendars = Listing(
         tool: ToolCatalog.listCalendarsName, things: "calendars",
-        statedDefault: "\(Configuration.defaultCalendarLimit) calendars to a page",
         limits: Configuration.calendarLimitRange, defaultLimit: Configuration.defaultCalendarLimit,
         store: { count in
             FakeEventStore(
@@ -98,14 +95,12 @@ struct BoundsTests {
 
     private static let search = Listing(
         tool: ToolCatalog.searchName, things: "events",
-        statedDefault: "\(Configuration.defaultSearchLimit) events to a page",
         limits: Configuration.searchLimitRange, defaultLimit: Configuration.defaultSearchLimit, arguments: august,
         store: { FakeEventStore(calendars: Fixtures.calendars + [wideCalendar], events: meetings($0)) },
         row: { "Invented meeting \(padded($0)) " })
 
     private static let attendees = Listing(
         tool: ToolCatalog.getName, things: "attendees",
-        statedDefault: "\(Configuration.defaultAttendeeLimit) attendees to a page",
         limits: Configuration.attendeeLimitRange, defaultLimit: Configuration.defaultAttendeeLimit,
         arguments: ["eventIdentifier": "ev-crowd", "max_characters": .int(Configuration.maxCharactersRange.upperBound)],
         store: { FakeEventStore(events: [crowd($0)]) },
@@ -177,14 +172,6 @@ struct BoundsTests {
         let range = Configuration.offsetRange
         #expect(negative.text.hasPrefix("offset=-1 is outside \(range.lowerBound)–\(range.upperBound); 0 was used.\n"))
         #expect(listing.rows(in: negative.text, of: 7) == Array(0..<7))
-    }
-
-    @Test("A listing states its order, and keeps it whatever order the store answers in")
-    func orderIsStated() {
-        let descriptions = Dictionary(uniqueKeysWithValues: ToolCatalog.all().map { ($0.name, $0.description ?? "") })
-        #expect(descriptions[ToolCatalog.listSourcesName]?.contains("ordered by title then sourceIdentifier") == true)
-        #expect(descriptions[ToolCatalog.listCalendarsName]?.contains("ordered by title then calendarIdentifier") == true)
-        #expect(descriptions[ToolCatalog.searchName]?.contains("ordered by startDate") == true)
     }
 
     @Test("Events that start together are ordered by end, the same on every call")
@@ -534,12 +521,12 @@ struct BoundsTests {
         #expect(Configuration.scanChunkDays <= 4 * 365)
     }
 
-    @Test("The instructions and every tool description are within the longest a client keeps")
+    @Test("Every tool description is within the longest a client keeps")
     func textsFit() {
-        #expect(ToolStandard.overlongTexts(instructions: CalendarMCPServer.instructions, catalog: ToolCatalog.all()).isEmpty)
+        #expect(ToolStandard.overlongDescriptions(ToolCatalog.all()).isEmpty)
     }
 
-    @Test("Every listing's schema and description state the default the code enforces", arguments: listings)
+    @Test("Every listing's schema states the limits and default the code enforces", arguments: listings)
     private func schemaStatesTheLimits(_ listing: Listing) throws {
         let tool = try #require(ToolCatalog.all().first { $0.name == listing.tool })
         let properties = tool.inputSchema.objectValue?["properties"]?.objectValue
@@ -547,7 +534,6 @@ struct BoundsTests {
         #expect(limit?["minimum"]?.intValue == listing.limits.lowerBound)
         #expect(limit?["maximum"]?.intValue == listing.limits.upperBound)
         #expect(limit?["default"]?.intValue == listing.defaultLimit)
-        #expect(tool.description?.contains(listing.statedDefault) == true, "\(listing.tool)")
     }
 
     @Test("Every integer in a schema with a default has it inside its range")
@@ -562,11 +548,5 @@ struct BoundsTests {
             if let items = node["items"] { walk(items, "\(path)[]") }
         }
         for tool in ToolCatalog.all() { walk(tool.inputSchema, tool.name) }
-    }
-
-    @Test("The texts the model reads state the sizes the code enforces")
-    func textsStateTheSizes() {
-        #expect(CalendarMCPServer.instructions.contains("no more than \(Configuration.longestScanDays) days"))
-        #expect(CalendarMCPServer.instructions.contains("after \(Configuration.callTimeout.components.seconds) seconds"))
     }
 }
