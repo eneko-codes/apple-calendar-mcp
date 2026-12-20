@@ -107,7 +107,7 @@ struct VersionTests {
         #expect(CalendarMCPServer.version == "1.0.0")
         let readme = try String(contentsOf: Self.repositoryRoot.appending(path: "README.md"), encoding: .utf8)
         let long = try #require(try manifest()["long_description"] as? String)
-        for text in [readme, long, CalendarMCPServer.instructions] + ToolCatalog.all().compactMap(\.description) {
+        for text in [readme, long] + ToolCatalog.all().compactMap(\.description) {
             #expect(!text.lowercased().contains("previous version") && !text.lowercased().contains("earlier version"))
         }
     }

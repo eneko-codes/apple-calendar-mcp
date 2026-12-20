@@ -18,7 +18,7 @@ struct CalendarToolsTests {
     func catalogueIsWellFormedAndClassified() {
         let names = ToolCatalog.all().map(\.name)
         #expect(names.count == Set(names).count)
-        #expect(names.count == 12)
+        #expect(names.count == 13)
         for tool in ToolCatalog.all() {
             #expect(tool.description?.isEmpty == false, "\(tool.name) has no description")
             #expect(tool.title?.isEmpty == false, "\(tool.name) has no title")
@@ -784,12 +784,12 @@ struct CalendarToolsTests {
     func moves() async {
         let store = FakeEventStore()
         let moved = await call(
-            ToolCatalog.updateName,
+            ToolCatalog.moveName,
             ["eventIdentifier": "ev-past", "calendarIdentifier": "cal-personal", "expected_name": "Quarterly review"],
             store: store)
         #expect((moved.json["calendar"] as? [String: Any])?["title"] as? String == "Personal")
         let intoReadOnly = await call(
-            ToolCatalog.updateName,
+            ToolCatalog.moveName,
             ["eventIdentifier": "ev-past", "calendarIdentifier": "cal-holidays", "expected_name": "Quarterly review"],
             store: store)
         #expect(intoReadOnly.isError)
@@ -801,15 +801,25 @@ struct CalendarToolsTests {
     func movesNeedTheName() async {
         let store = FakeEventStore()
         let move: [String: Value] = ["eventIdentifier": "ev-past", "calendarIdentifier": "cal-personal"]
-        let missing = await call(ToolCatalog.updateName, move, store: store)
+        let missing = await call(ToolCatalog.moveName, move, store: store)
         #expect(missing.isError)
-        #expect(missing.failure == "ToolError.requiredWith")
+        #expect(missing.failure == "ToolError.missingArgument")
         let wrong = await call(
-            ToolCatalog.updateName, move.merging(["expected_name": "Dentist"]) { _, new in new }, store: store)
+            ToolCatalog.moveName, move.merging(["expected_name": "Dentist"]) { _, new in new }, store: store)
         #expect(wrong.isError)
         #expect(wrong.failure == "ToolError.nameMismatch")
         #expect(wrong.text.contains("'Quarterly review'") && wrong.text.contains("'Dentist'"))
         #expect(wrong.objects == [TouchedObject(name: "Quarterly review", identifier: "ev-past")])
+        #expect(store.updated.isEmpty)
+    }
+
+    @Test("An update refuses a calendar and names the tool that moves an event")
+    func updateDoesNotMove() async {
+        let store = FakeEventStore()
+        let result = await call(
+            ToolCatalog.updateName, ["eventIdentifier": "ev-past", "calendarIdentifier": "cal-personal"], store: store)
+        #expect(result.isError)
+        #expect(result.text.contains(ToolCatalog.moveName))
         #expect(store.updated.isEmpty)
     }
 
@@ -938,7 +948,7 @@ struct CalendarToolsTests {
         let tools = CalendarTools(store: FakeEventStore(), calendar: Fixtures.calendar)
         let handler = CalendarMCPServer.handler(tools: tools, log: { line in lines.withLock { $0.append(line) } })
         _ = await handler.respond(
-            to: #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"calendar_delete_event","arguments":{"eventIdentifier":"ev-past","expected_name":"Quarterly review","confirm":true}}}"#)
+            to: #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"calendar_delete_event","arguments":{"eventIdentifier":"ev-past","expected_name":"Quarterly review","confirm":true}}}"#)
         let written = lines.withLock { $0 }
         #expect(written.count == 2)
         let first = try #require(written.first)
