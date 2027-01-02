@@ -28,7 +28,7 @@ What EventKit answers with an Objective-C exception, which Swift cannot catch, i
 
 An occurrence is addressed by `eventIdentifier` and `occurrenceDate`; its object name in results and in the log is its title with the date. `expected_name` is always the title.
 
-Arguments are checked before access is asked for: unknown arguments, required ones, `confirm` and `dependentRequired` in `requireDeclared`, so a refused call never raises the consent dialog.
+Arguments are checked before access is asked for: unknown arguments in `run`, then required ones, `confirm` and `dependentRequired` in `requireDeclared`, so a refused call never raises the consent dialog.
 
 ## Changes
 
