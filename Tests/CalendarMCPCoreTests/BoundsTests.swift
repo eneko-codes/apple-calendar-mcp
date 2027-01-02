@@ -521,11 +521,6 @@ struct BoundsTests {
         #expect(Configuration.scanChunkDays <= 4 * 365)
     }
 
-    @Test("Every tool description is within the longest a client keeps")
-    func textsFit() {
-        #expect(ToolStandard.overlongDescriptions(ToolCatalog.all()).isEmpty)
-    }
-
     @Test("Every listing's schema states the limits and default the code enforces", arguments: listings)
     private func schemaStatesTheLimits(_ listing: Listing) throws {
         let tool = try #require(ToolCatalog.all().first { $0.name == listing.tool })

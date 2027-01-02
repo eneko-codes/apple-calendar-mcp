@@ -42,7 +42,7 @@ Every call is logged, reads included, to `~/Library/Logs/codes.eneko.mcp/apple-c
 
 ## Install and build
 
-Requirements: macOS 27.0 or later, Swift 6.0 or later (Xcode 27 ships it) and a code signing identity.
+Requirements: macOS 27.3 or later, Swift 6.0 or later (Xcode 27.3 ships it) and a code signing identity.
 
 Run `./scripts/pack.sh` from the repository folder. It builds the release binary for Apple silicon, takes the icon from the Calendar.app installed on this Mac (the icon is never committed), signs the binary with the entitlements, checks the sandbox and the tools, and writes `dist/apple-calendar-mcp.mcpb`. Set `MCPB_SIGN_IDENTITY` to the name or hash of your Developer ID Application certificate; unset, it signs ad hoc and macOS asks for permission again after every rebuild. Then open `dist/apple-calendar-mcp.mcpb` with Claude Desktop.
 

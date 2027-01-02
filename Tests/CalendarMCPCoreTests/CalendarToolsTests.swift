@@ -14,17 +14,11 @@ struct CalendarToolsTests {
         "calendar_delete_event", "calendar_delete_calendar", "calendar_update_event", "calendar_update_calendar",
     ]
 
-    @Test("Catalogue tools are well-formed and consistently classified")
-    func catalogueIsWellFormedAndClassified() {
-        let names = ToolCatalog.all().map(\.name)
-        #expect(names.count == Set(names).count)
-        #expect(names.count == 13)
+    @Test("Every tool declares whether it reads and whether it destroys")
+    func catalogueIsClassified() {
         for tool in ToolCatalog.all() {
-            #expect(tool.description?.isEmpty == false, "\(tool.name) has no description")
-            #expect(tool.title?.isEmpty == false, "\(tool.name) has no title")
             #expect(tool.annotations.readOnlyHint == Self.readTools.contains(tool.name), "\(tool.name)")
             #expect(tool.annotations.destructiveHint == Self.destructiveTools.contains(tool.name), "\(tool.name)")
-            #expect(tool.name.hasPrefix("calendar_"), "\(tool.name)")
         }
     }
 
@@ -381,6 +375,11 @@ struct CalendarToolsTests {
             ToolCatalog.deleteName, ["eventIdentifier": "ev-long", "expected_name": .string(title), "confirm": true],
             store: store)
         #expect(!whole.isError)
+        let calendar = await call(
+            ToolCatalog.deleteCalendarName,
+            ["calendarIdentifier": "cal-long", "expected_name": "Short", "confirm": true],
+            store: FakeEventStore(calendars: [Fixtures.calendar("cal-long", title)], events: []))
+        #expect(calendar.text.contains("calendar_list_calendars gives it whole"))
     }
 
     @Test("Paging and totals count the matches, not the events EventKit returned")

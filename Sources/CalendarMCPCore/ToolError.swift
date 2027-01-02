@@ -114,9 +114,10 @@ public enum ToolError: Error, Equatable {
                 """
 
         case .nameMismatch(let kind, let expected, let present):
+            let reader = kind == "calendar" ? ToolCatalog.listCalendarsName : ToolCatalog.getName
             let whole =
                 present.count > ToolStandard.echoWidth
-                ? "The title is longer than \(ToolStandard.echoWidth) characters and is cut here; calendar_get_event gives it whole."
+                ? "The title is longer than \(ToolStandard.echoWidth) characters and is cut here; \(reader) gives it whole."
                 : "If the identifier is the one meant, pass the title shown here."
             return """
                 The \(kind) is titled '\(ToolStandard.echo(present))', not '\(ToolStandard.echo(expected))'. Nothing was changed.
